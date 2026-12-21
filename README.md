@@ -30,6 +30,10 @@ Folio runs a Linux 6.18 desktop on the first Kindle Paperwhite. Open it from KUA
 
 If the reader stops responding, give the watchdog time to recover. If necessary, use the normal Kindle power-button restart. Avoid forced resets while storage is being created. To uninstall, first return to Amazon software. Back up `folio/data.ext4` if you want your files and settings. Remove only `extensions/folio` and `folio` from the Kindle drive.
 
+## Hardware verification
+
+The five-minute session booted on an EY21, completed five display updates and returned to stock automatically. See [hardware results and limitations](HARDWARE.md) for the measured memory use, frequency and recovery checks.
+
 ## What runs
 
 - The KUAL loader reads Papyrus VCOM from sysfs and selects matching WBF and WRF files using the stock panel ID on each launch. It checks the WBF CRC, matching headers and waveform offsets. Only the in-memory device tree receives those values. No calibration download, partition flashing or external computer is needed to start Folio.
