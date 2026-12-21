@@ -1,0 +1,14 @@
+/.lab/
+/dist/
+/sources/
+**/target/
+__pycache__/
+*.pyc
+*.wrf
+*.wbf
+*.sfs
+*.ext4*
+*.ko
+*.zip
+*.log
+transfer.json

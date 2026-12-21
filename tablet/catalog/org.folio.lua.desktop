@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lua
+Icon=/usr/share/pixmaps/folio-lua.png
+Exec=lua
+Terminal=true
+Categories=Utility;X-Folio;
+X-Folio-Order=6

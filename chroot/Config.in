@@ -1,0 +1,3 @@
+menu "Paperwhite userspace"
+source "$BR2_EXTERNAL_PW1_USERSPACE_PATH/package/pw1-tools/Config.in"
+endmenu

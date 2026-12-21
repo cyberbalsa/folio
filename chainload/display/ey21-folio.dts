@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "ey21-display.dts"
+
+&iomuxc {
+    power_key_pins: pmicgrp {
+        fsl,pins = <
+            MX50_PAD_CSPI_SCLK__CSPI_SCLK 0x80000000
+            MX50_PAD_CSPI_MISO__CSPI_MISO 0x80000000
+            MX50_PAD_CSPI_MOSI__CSPI_MOSI 0x80000000
+            MX50_PAD_CSPI_SS0__CSPI_SS0 0x80000000
+        >;
+    };
+};
+
+&cspi {
+    pinctrl-names = "default";
+    pinctrl-0 = <&power_key_pins>;
+    status = "okay";
+    button@0 {
+        compatible = "amazon,ey21-power-key";
+        reg = <0>;
+        spi-max-frequency = <2000000>;
+        spi-cs-high;
+    };
+};

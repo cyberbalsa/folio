@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="folio_eink_v1">
+  <interface name="folio_eink_manager_v1" version="1">
+    <description summary="optional e-paper update hints">
+      Hints apply only to the client's own xdg toplevel. No request grants
+      framebuffer access or forces a waveform. A compositor may ignore any hint.
+      The hints last until reset or until the surface is destroyed.
+    </description>
+    <enum name="intent">
+      <entry name="automatic" value="0" summary="normal interactive UI"/>
+      <entry name="reading" value="1" summary="stable page turns"/>
+      <entry name="typing" value="2" summary="batch rapid text edits"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="set_intent">
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="intent" type="uint" enum="intent"/>
+    </request>
+    <request name="request_clean">
+      <description summary="suggest a clearing pass on the next changed frame">
+        Applied to visible application content only. May be throttled or
+        coalesced. Does not request a redraw of an unchanged frame.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="set_profile">
+      <description summary="suggest an installed profile">
+        Use an installed profile name without a suffix. An empty string
+        restores the system preference. User overrides have priority.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="name" type="string"/>
+    </request>
+    <event name="capabilities">
+      <arg name="gray_levels" type="uint" summary="number of display gray levels"/>
+    </event>
+  </interface>
+</protocol>

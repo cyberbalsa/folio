@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "../bringup.dts"
+#include <dt-bindings/clock/imx5-clock.h>
+/ {
+    panel_vin: regulator-panel-vin {
+        compatible = "regulator-fixed";
+        regulator-name = "panel-vin-existing-3v3";
+        regulator-min-microvolt = <3300000>;
+        regulator-max-microvolt = <3300000>;
+        regulator-always-on;
+    };
+};
+&i2c2 {
+    status = "okay";
+    clock-frequency = <100000>;
+    pinctrl-names = "default";
+    pinctrl-0 = <&panel_i2c>;
+    papyrus: pmic@68 {
+        compatible = "ti,tps65185";
+        reg = <0x68>;
+        pinctrl-names = "default";
+        pinctrl-0 = <&panel_power>;
+        vin-supply = <&panel_vin>;
+        vposneg-supply = <&panel_rails>;
+        pwr-good-gpios = <&gpio3 28 GPIO_ACTIVE_HIGH>;
+        wakeup-gpios = <&gpio3 29 GPIO_ACTIVE_HIGH>;
+        /* Leave GPIO3_30 as an input. Only PWR_GOOD uses an IRQ on EY21. */
+        regulators {
+            panel_rails: vposneg { regulator-name = "panel-rails"; };
+            panel_vcom: vcom {
+                regulator-name = "panel-vcom";
+                regulator-min-microvolt = <500000>;
+                regulator-max-microvolt = <3500000>;
+            };
+        };
+    };
+};
+&{/soc} {
+    epdc: epdc@41010000 {
+        compatible = "amazon,ey21-epdc";
+        reg = <0x41010000 0x2000>;
+        interrupts = <27>;
+        clocks = <&clks IMX5_CLK_EPDC_APBH>, <&clks IMX5_CLK_EPDC_AXI>, <&clks IMX5_CLK_EPDC_PIX>;
+        clock-names = "apbh", "axi", "pix";
+        pinctrl-names = "default", "active", "sleep";
+        pinctrl-0 = <&panel_bus &panel_idle>;
+        pinctrl-1 = <&panel_bus &panel_active>;
+        pinctrl-2 = <&panel_bus &panel_idle>;
+        gate-start-gpios = <&gpio3 17 GPIO_ACTIVE_HIGH>;
+        source-enable-gpios = <&gpio4 25 GPIO_ACTIVE_HIGH>;
+        vposneg-supply = <&panel_rails>;
+        vcom-supply = <&panel_vcom>;
+        temperature-sensor = <&papyrus>;
+        status = "okay";
+    };
+};
+&iomuxc {
+    panel_i2c: panel-i2c {
+        fsl,pins = <MX50_PAD_I2C2_SCL__I2C2_SCL 0x4000012e MX50_PAD_I2C2_SDA__I2C2_SDA 0x4000012e>;
+    };
+    panel_power: panel-power {
+        fsl,pins = <MX50_PAD_EPDC_PWRSTAT__GPIO3_28 0xec
+                    MX50_PAD_EPDC_PWRCTRL0__GPIO3_29 0x84
+                    MX50_PAD_EPDC_PWRCTRL1__GPIO3_30 0x84>;
+    };
+    panel_idle: panel-idle {
+        fsl,pins = <MX50_PAD_EPDC_GDSP__GPIO3_17 0x84 MX50_PAD_EPDC_SDCE0__GPIO4_25 0x84>;
+    };
+    panel_active: panel-active {
+        fsl,pins = <MX50_PAD_EPDC_GDSP__EPCD_GDSP 0x84 MX50_PAD_EPDC_SDCE0__EPCD_SDCE_0 0x84>;
+    };
+    panel_bus: panel-bus {
+        fsl,pins = <
+            MX50_PAD_EPDC_PWRCOM__EPCD_PWRCOM 0x84
+            MX50_PAD_EPDC_D0__EPDC_SDDO_0 0x84
+            MX50_PAD_EPDC_D1__EPDC_SDDO_1 0x84
+            MX50_PAD_EPDC_D2__EPDC_SDDO_2 0x84
+            MX50_PAD_EPDC_D3__EPDC_SDDO_3 0x84
+            MX50_PAD_EPDC_D4__EPDC_SDDO_4 0x84
+            MX50_PAD_EPDC_D5__EPDC_SDDO_5 0x84
+            MX50_PAD_EPDC_D6__EPDC_SDDO_6 0x84
+            MX50_PAD_EPDC_D7__EPDC_SDDO_7 0x84
+            MX50_PAD_EPDC_D8__EPDC_SDDO_8 0x84
+            MX50_PAD_EPDC_D9__EPDC_SDDO_9 0x84
+            MX50_PAD_EPDC_D10__EPDC_SDDO_10 0x84
+            MX50_PAD_EPDC_D11__EPDC_SDDO_11 0x84
+            MX50_PAD_EPDC_D12__EPDC_SDDO_12 0x84
+            MX50_PAD_EPDC_D13__EPDC_SDDO_13 0x84
+            MX50_PAD_EPDC_D14__EPDC_SDDO_14 0x84
+            MX50_PAD_EPDC_D15__EPDC_SDDO_15 0x84
+            MX50_PAD_EPDC_BDR0__EPCD_BDR_0 0x84
+            MX50_PAD_EPDC_BDR1__EPCD_BDR_1 0x84
+            MX50_PAD_EPDC_GDCLK__EPDC_GDCLK 0x84
+            MX50_PAD_EPDC_GDOE__EPCD_GDOE 0x84
+            MX50_PAD_EPDC_GDRL__EPCD_GDRL 0x84
+            MX50_PAD_EPDC_SDCLK__EPCD_SDCLK 0x84
+            MX50_PAD_EPDC_SDCLKN__EPCD_SDCLKN 0x84
+            MX50_PAD_EPDC_SDLE__EPCD_SDLE 0x84
+            MX50_PAD_EPDC_SDOE__EPCD_SDOE 0x84
+            MX50_PAD_EPDC_SDOED__EPCD_SDOED 0x84
+            MX50_PAD_EPDC_SDOEZ__EPCD_SDOEZ 0x84
+            MX50_PAD_EPDC_SDSHR__EPCD_SDSHR 0x84
+            MX50_PAD_EPDC_VCOM0__EPCD_VCOM_0 0x84
+            MX50_PAD_EPDC_VCOM1__EPCD_VCOM_1 0x84
+            MX50_PAD_EPDC_PWRCTRL2__EPCD_PWRCTRL2 0x84
+            MX50_PAD_EPDC_PWRCTRL3__EPCD_PWRCTRL3 0x84
+            MX50_PAD_EPDC_SDCE1__EPCD_SDCE_1 0x84
+            MX50_PAD_EPDC_SDCE2__EPCD_SDCE_2 0x84
+            MX50_PAD_EPDC_SDCE3__EPCD_SDCE_3 0x84
+            MX50_PAD_EPDC_SDCE4__EPCD_SDCE_4 0x84
+            MX50_PAD_EPDC_SDCE5__EPCD_SDCE_5 0x84
+        >;
+    };
+};

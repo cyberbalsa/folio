@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Minimal handoff model. Preserve the UART pin configuration from Lab126.
+// No board-specific GPIOs, regulators, storage, panel, USB, or wireless nodes.
+/dts-v1/;
+#include "imx50.dtsi"
+
+/ {
+	model = "Paperwhite 1 EY21 serial trial";
+	compatible = "qemu,pw1-lab", "fsl,imx50";
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "console=ttymxc0,115200 earlycon loglevel=7 panic=0";
+	};
+
+	memory@70000000 {
+		device_type = "memory";
+		reg = <0x70000000 0x10000000>;
+	};
+
+	// Lab126 mach/memory.h reserves the top four pages for watchdog logs.
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		watchdog-log@7fffc000 {
+			reg = <0x7fffc000 0x4000>;
+			no-map;
+		};
+	};
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&wdog1 {
+	/* Avoid briefly selecting the driver's default 60 s when it finds a
+	 * watchdog already running during the handoff. */
+	timeout-sec = <12>;
+	status = "okay";
+};
+
+&usbphy0 {
+	status = "disabled";
+};

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/imx5-clock.h>
+
+/* Fixed rail. Only the CPU divider changes, matching the two Yoshime
+ * rates with PLL1 at 800 MHz. No cpu-supply or voltage requests here.
+ */
+/ {
+    ey21_cpu_opps: opp-table-cpu {
+        compatible = "operating-points-v2";
+
+        opp-160000000 {
+            opp-hz = /bits/ 64 <160000000>;
+        };
+
+        opp-800000000 {
+            opp-hz = /bits/ 64 <800000000>;
+        };
+    };
+
+    cpus {
+        cpu@0 {
+            clocks = <&clks IMX5_CLK_CPU_PODF>;
+            operating-points-v2 = <&ey21_cpu_opps>;
+        };
+    };
+};

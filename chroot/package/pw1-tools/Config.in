@@ -1,0 +1,4 @@
+config BR2_PACKAGE_PW1_TOOLS
+	bool "pw1-tools"
+	help
+	  Small scripts using standard Linux interfaces on the physical reader.

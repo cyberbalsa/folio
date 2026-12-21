@@ -1,0 +1,32 @@
+#!/bin/sh
+# Standard nl80211 + wpa_supplicant; never print credentials.
+set -eu
+case "${1:-status}" in
+    start)
+        test -s /etc/wpa_supplicant.conf
+        mkdir -p /run/wpa_supplicant
+        chmod 0700 /run/wpa_supplicant
+        ip link set wlan0 up
+        wpa_supplicant -B -D nl80211 -i wlan0 -c /etc/wpa_supplicant.conf \
+            -P /run/wpa_supplicant.pid
+        connected=0
+        for attempt in $(seq 1 30); do
+            if wpa_cli -p /run/wpa_supplicant -i wlan0 status | grep -q '^wpa_state=COMPLETED$'; then
+                connected=1
+                break
+            fi
+            sleep 1
+        done
+        test "$connected" = 1
+        udhcpc -i wlan0 -q -t 10 -T 3
+        ;;
+    status)
+        wpa_cli -p /run/wpa_supplicant -i wlan0 status
+        ip -4 addr show dev wlan0
+        ;;
+    stop)
+        wpa_cli -p /run/wpa_supplicant -i wlan0 terminate
+        ip link set wlan0 down
+        ;;
+    *) echo 'usage: pw1-wifi start|status|stop' >&2; exit 2 ;;
+esac

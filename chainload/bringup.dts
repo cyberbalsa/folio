@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "imx50-ey21-serial.dts"
+#include "imx50-pinfunc.h"
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+    model = "Amazon Kindle Paperwhite EY21 hardware bring-up";
+    compatible = "amazon,kindle-paperwhite", "fsl,imx50";
+
+    wifi_power: regulator-wifi {
+        compatible = "regulator-fixed";
+        regulator-name = "wifi-enable";
+        pinctrl-names = "default";
+        pinctrl-0 = <&wifi_enable>;
+        regulator-min-microvolt = <3300000>;
+        regulator-max-microvolt = <3300000>;
+        gpio = <&gpio5 28 GPIO_ACTIVE_HIGH>;
+        enable-active-high;
+        startup-delay-us = <100000>;
+    };
+
+    frontlight {
+        compatible = "pwm-backlight";
+        pwms = <&pwm1 0 40000 0>;
+        brightness-levels = <0 255>;
+        num-interpolated-steps = <255>;
+        default-brightness-level = <0>;
+    };
+};
+
+&usbphy0 { status = "okay"; };
+&usbotg { dr_mode = "peripheral"; phy_type = "utmi_wide"; status = "okay"; };
+&usbh1 { status = "disabled"; };
+&wdog1 { timeout-sec = <30>; };
+
+&esdhc3 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&emmc_pins>;
+    bus-width = <8>;
+    max-frequency = <25000000>;
+    non-removable;
+    no-sd;
+    no-sdio;
+    disable-wp;
+    status = "okay";
+};
+
+&esdhc2 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&wifi_pins>;
+    bus-width = <4>;
+    max-frequency = <25000000>;
+    non-removable;
+    no-mmc;
+    no-sd;
+    disable-wp;
+    cap-sdio-irq;
+    vmmc-supply = <&wifi_power>;
+    status = "okay";
+};
+
+&pwm1 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&frontlight_pin>;
+    status = "okay";
+};
+
+&i2c3 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&touch_pins>;
+    clock-frequency = <400000>;
+    status = "okay";
+    touchscreen@24 {
+        compatible = "amazon,ey21-touch", "cypress,cy8ctma340";
+        reg = <0x24>;
+        interrupt-parent = <&gpio4>;
+        interrupts = <2 IRQ_TYPE_EDGE_FALLING>;
+        reset-gpios = <&gpio4 0 GPIO_ACTIVE_LOW>;
+        touchscreen-size-x = <758>;
+        touchscreen-size-y = <1024>;
+        use-handshake;
+        bootloader-key = [00 01 02 03 04 05 06 07];
+    };
+};
+
+&iomuxc {
+    frontlight_pin: frontlightgrp {
+        fsl,pins = <MX50_PAD_PWM1__PWM1_PWMO 0x4>;
+    };
+    emmc_pins: emmcgrp {
+        fsl,pins = <
+            MX50_PAD_SD3_CMD__ESDHC3_CMD 0x400001e4
+            MX50_PAD_SD3_CLK__ESDHC3_CLK 0x400000d4
+            MX50_PAD_SD3_D0__ESDHC3_DAT0 0x1d4
+            MX50_PAD_SD3_D1__ESDHC3_DAT1 0x1d4
+            MX50_PAD_SD3_D2__ESDHC3_DAT2 0x1d4
+            MX50_PAD_SD3_D3__ESDHC3_DAT3 0x1d4
+            MX50_PAD_SD3_D4__ESDHC3_DAT4 0x1d4
+            MX50_PAD_SD3_D5__ESDHC3_DAT5 0x1d4
+            MX50_PAD_SD3_D6__ESDHC3_DAT6 0x1d4
+            MX50_PAD_SD3_D7__ESDHC3_DAT7 0x1d4
+        >;
+    };
+    wifi_enable: wifipwrgrp {
+        fsl,pins = <MX50_PAD_SD3_WP__GPIO5_28 0xe8>;
+    };
+    wifi_pins: wifigrp {
+        fsl,pins = <
+            MX50_PAD_SD2_CLK__ESDHC2_CLK 0x400001d6
+            MX50_PAD_SD2_CMD__ESDHC2_CMD 0x400001e6
+            MX50_PAD_SD2_D0__ESDHC2_DAT0 0x1d6
+            MX50_PAD_SD2_D1__ESDHC2_DAT1 0x1d6
+            MX50_PAD_SD2_D2__ESDHC2_DAT2 0x1d6
+            MX50_PAD_SD2_D3__ESDHC2_DAT3 0x1e6
+        >;
+    };
+    touch_pins: touchgrp {
+        fsl,pins = <
+            MX50_PAD_I2C3_SDA__I2C3_SDA 0x4000012e
+            MX50_PAD_I2C3_SCL__I2C3_SCL 0x4000012e
+            MX50_PAD_KEY_COL0__GPIO4_0 0x4c
+            MX50_PAD_KEY_COL1__GPIO4_2 0xe4
+        >;
+    };
+};

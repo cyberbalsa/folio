@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Library
+Icon=/usr/share/pixmaps/folio-reader.png
+Exec=folio-reader %f
+Terminal=false
+Categories=Office;Viewer;X-Folio;
+X-Folio-Order=1
+MimeType=application/epub+zip;text/plain;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Nano
+Icon=/usr/share/pixmaps/folio-nano.png
+Exec=nano
+Terminal=true
+Categories=Utility;X-Folio;
+X-Folio-Order=5

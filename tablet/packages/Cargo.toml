@@ -1,0 +1,10 @@
+[package]
+name = "folio-packages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-core.workspace = true
+anyhow.workspace = true
+fltk.workspace = true

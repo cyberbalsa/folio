@@ -1,0 +1,11 @@
+[package]
+name = "folio-keyboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+folio-core.workspace = true
+fltk.workspace = true
+folio-protocol.workspace = true

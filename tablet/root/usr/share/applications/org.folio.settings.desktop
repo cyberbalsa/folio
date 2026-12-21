@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Icon=/usr/share/pixmaps/folio-settings.png
+Exec=folio-settings
+Terminal=false
+Categories=Utility;X-Folio;
+X-Folio-Order=4

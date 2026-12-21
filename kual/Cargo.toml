@@ -1,0 +1,19 @@
+[package]
+name = "folio-loader"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+crc32fast = "1"
+flate2 = "1"
+libc = "0.2"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

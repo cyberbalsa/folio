@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Icon=/usr/share/pixmaps/folio-terminal.png
+Exec=foot
+Terminal=false
+Categories=System;TerminalEmulator;X-Folio;
+X-Folio-Order=2

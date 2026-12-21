@@ -1,0 +1,17 @@
+[package]
+name = "folio-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+folio-core.workspace = true
+smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend", "renderer_pixman"] }
+folio-panel = {path = "../panel"}
+libc.workspace = true
+folio-protocol.workspace = true
+wayland-server = "0.31"
+wayland-scanner = "0.31"
+wayland-backend = "0.3"
+folio-refresh.workspace = true

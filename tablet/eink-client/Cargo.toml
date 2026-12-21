@@ -1,0 +1,13 @@
+[package]
+name = "folio-eink-client"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+wayland-client = "0.31"
+wayland-scanner = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+raw-window-handle = "0.6"
+folio-refresh.workspace = true

@@ -1,0 +1,3 @@
+obj-m := pw1-chain.o
+pw1-chain-y := handoff.o transition.o
+ccflags-y := -Werror

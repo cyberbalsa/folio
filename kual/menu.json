@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "name": "Folio",
+      "priority": 0,
+      "items": [
+        { "name": "Check installation", "action": "./folio-loader", "params": "check" },
+        { "name": "Try Folio (5 minutes)", "action": "./folio-loader", "params": "trial" },
+        { "name": "Start Folio (up to 2 hours)", "action": "./folio-loader", "params": "start" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[workspace]
+members = ["boot", "core", "home", "panel", "reader", "packages", "session", "settings", "compositor", "status", "navigation", "keyboard", "protocol", "refresh", "eink-client", "wake"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+folio-refresh = {path = "refresh"}
+folio-protocol = { path = "protocol" }
+folio-core = { path = "core" }
+anyhow = "1"
+fltk = { version = "=1.5.24", features = ["use-wayland", "use-ninja", "rwh06"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

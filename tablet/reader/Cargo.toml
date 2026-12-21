@@ -1,0 +1,14 @@
+[package]
+name = "folio-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-core.workspace = true
+folio-protocol.workspace = true
+anyhow.workspace = true
+fltk.workspace = true
+epub = "2.1"
+html2text = "0.16"
+folio-eink-client = { path = "../eink-client" }

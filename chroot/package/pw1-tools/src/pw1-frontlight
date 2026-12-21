@@ -1,0 +1,59 @@
+#!/bin/sh
+# Standard backlight class; writes never exceed the driver's reported range.
+set -eu
+path=/sys/class/backlight/frontlight
+test -d "$path"
+timer=/run/pw1-frontlight.timer
+
+# The chroot mounts /run as tmpfs. Lock the same inode across invocations.
+# A later set (even at the same level), cancel or timer replaces the owner.
+lock_timer() {
+    umask 077
+    exec 9>>"$timer"
+    flock 9
+}
+
+case "${1:-status}" in
+    status)
+        test "$#" -le 1
+        printf 'brightness=%s max=%s\n' "$(cat "$path/brightness")" "$(cat "$path/max_brightness")"
+        ;;
+    set)
+        test "$#" -eq 2
+        case "$2" in
+            [0-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
+            *) echo 'brightness must be a decimal integer from 0 to 255' >&2; exit 2 ;;
+        esac
+        test "$2" -le "$(cat "$path/max_brightness")"
+        lock_timer
+        printf '%s\n' "$2" >"$path/brightness"
+        : >"$timer"
+        ;;
+    off-after)
+        test "$#" -eq 2
+        case "$2" in
+            ''|0*|*[!0-9]*|??????*) echo 'expected 1 to 86400 seconds' >&2; exit 2 ;;
+        esac
+        test "$2" -le 86400 || { echo 'expected 1 to 86400 seconds' >&2; exit 2; }
+        lock_timer
+        level=$(cat "$path/brightness")
+        : >"$timer"
+        test "$level" != 0 || exit 0
+        printf '%s\n' "$$" >"$timer"
+        flock -u 9
+        sleep "$2"
+        flock 9
+        test "$(cat "$timer")" = "$$" || exit 0
+        : >"$timer"
+        # Also respect a different brightness written directly through sysfs.
+        if test "$(cat "$path/brightness")" = "$level"; then
+            printf '0\n' >"$path/brightness"
+        fi
+        ;;
+    cancel)
+        test "$#" -eq 1
+        lock_timer
+        : >"$timer"
+        ;;
+    *) echo 'usage: pw1-frontlight [status|set N|off-after SECONDS|cancel]' >&2; exit 2 ;;
+esac

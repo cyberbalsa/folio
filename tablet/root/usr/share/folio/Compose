@@ -1,0 +1,4 @@
+# Minimal compose table for hardware keyboards.
+<Multi_key> <apostrophe> <e> : "\303\251" U00E9
+<Multi_key> <asciitilde> <n> : "\303\261" U00F1
+<Multi_key> <o> <e> : "\305\223" U0153

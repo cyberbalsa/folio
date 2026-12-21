@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Packages
+Icon=/usr/share/pixmaps/folio-packages.png
+Exec=folio-packages
+Terminal=false
+Categories=Utility;X-Folio;
+X-Folio-Order=3

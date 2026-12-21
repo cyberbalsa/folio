@@ -1,0 +1,13 @@
+[package]
+name = "folio-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-wake = { path = "../wake" }
+folio-core.workspace = true
+anyhow.workspace = true
+fltk.workspace = true
+folio-protocol.workspace = true
+folio-refresh.workspace = true
