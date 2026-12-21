@@ -23,6 +23,7 @@ def validate_kernel(payload: bytes) -> None:
     require(magic == 0x016F2818 and start < end, "invalid zImage")
     require(len(payload) < 8 << 20, "handoff size limit")
     dtb = payload[end - start :]
+    require(((end - start) % (1 << 20)) + len(dtb) <= 2 << 20, "early DTB map overflow")
     require(struct.unpack_from(">II", dtb) == (0xD00DFEED, len(dtb)), "bad DTB")
     for key, marker in (
         (b"amazon,vcom-microvolt", 0xF013CA1B),
@@ -33,7 +34,10 @@ def validate_kernel(payload: bytes) -> None:
         require(key + b"\0" in dtb and dtb.count(tag) == 1, "missing or filled slot")
         offset = dtb.index(tag)
         require(offset % 4 == 0, "unaligned slot")
-    require(dtb[offset + 4 : offset + 4 + (2 << 20)] == bytes(2 << 20), "nonblank waveform")
+    require(
+        dtb[offset + 4 : offset + 4 + (1536 << 10)] == bytes(1536 << 10),
+        "nonblank waveform",
+    )
 
 
 def main() -> None:
@@ -46,16 +50,23 @@ def main() -> None:
     menu = json.loads((HERE / "menu.json").read_text())["items"][0]["items"]
     require([entry["params"] for entry in menu] == ["check", "trial", "start"], "menu")
     require(all(e["action"] == "./folio-loader" for e in menu), "action")
-    require(ElementTree.parse(HERE / "config.xml").findtext("menus/menu") == "menu.json", "XML")
+    require(
+        ElementTree.parse(HERE / "config.xml").findtext("menus/menu") == "menu.json",
+        "XML",
+    )
     system = image / "system.sfs"
     require(system.stat().st_size < 512_000_000, "base size limit")
     base = hashlib.sha256(system.read_bytes()).hexdigest()
     seed = image / "data.ext4.gz"
     with gzip.open(seed) as src:
         state = src.read((128 << 20) + 1)
-    require(len(state) == 128 << 20 and state[1080:1082] == b"\x53\xef", "bad ext4 seed")
+    require(
+        len(state) == 128 << 20 and state[1080:1082] == b"\x53\xef", "bad ext4 seed"
+    )
     checksum = hashlib.sha256(state).hexdigest()
-    require(checksum == (image / "state.sha256").read_text().split()[0], "state checksum")
+    require(
+        checksum == (image / "state.sha256").read_text().split()[0], "state checksum"
+    )
     del state
     loader = (image / "folio-loader").read_bytes()
     files = {
@@ -78,7 +89,9 @@ def main() -> None:
     ]:
         require(value.encode() in loader, "loader does not match release")
     args.zipfile.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(args.zipfile, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as out:
+    with zipfile.ZipFile(
+        args.zipfile, "w", zipfile.ZIP_DEFLATED, compresslevel=6
+    ) as out:
         for name, path in files.items():
             info = zipfile.ZipInfo("extensions/folio/" + name)
             info.create_system = 3

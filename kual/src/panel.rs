@@ -2,7 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path};
 
-const CAPACITY: usize = 2 << 20;
+// Early ARM32 maps two 1 MiB sections starting at the rounded-down
+// DT address. This leaves room for the offset and the rest of the DTB.
+const CAPACITY: usize = 1536 << 10;
 const HEADER: usize = 48;
 const MODES: usize = 8;
 const VCOM: [u8; 4] = 0xf013_ca1bu32.to_be_bytes();
@@ -104,6 +106,11 @@ pub fn personalize(image: &mut [u8], trial: bool) -> Result<()> {
     ensure!(image.len() >= 88 && image[36..40] == 0x016f2818u32.to_le_bytes());
     let start = u32::from_le_bytes(image[40..44].try_into()?);
     let end = u32::from_le_bytes(image[44..48].try_into()?);
+    let zsize = end.checked_sub(start).context("zImage length")? as usize;
+    ensure!(
+        image.len() <= (zsize & !0xf_ffff) + (2 << 20),
+        "DTB exceeds ARM early mapping"
+    );
     let dtb = image
         .get_mut(end.checked_sub(start).context("zImage length")? as usize..)
         .context("DTB missing")?;

@@ -32,7 +32,7 @@ DTS
 ${CROSS_COMPILE}gcc -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
     -I/probe -I/kernel-source/arch/arm/boot/dts/nxp/imx -I/kernel-source/include \
     /tmp/board.dts >/tmp/board.pp
-truncate -s 2097152 /tmp/blank
+truncate -s 1572864 /tmp/blank
 cat >>/tmp/board.pp <<'DTS'
 &esdhc2 { status = "disabled"; };
 &{/chosen} { folio,session-seconds = <0xf013ad1e>; };
@@ -47,3 +47,6 @@ DTS
 dtc -q -I dts -O dtb -o bringup.dtb /tmp/board.pp
 cat kernel/arch/arm/boot/zImage bringup.dtb >bringup.payload
 (( $(stat -c %s bringup.payload) < 8388608 ))
+# The destination address is 1 MiB aligned. head.S maps only two sections.
+zbytes=$(stat -c %s kernel/arch/arm/boot/zImage)
+(( (zbytes % 1048576) + $(stat -c %s bringup.dtb) <= 2097152 ))
