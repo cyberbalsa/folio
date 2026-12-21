@@ -22,3 +22,8 @@ cargo build --release --target "$target"
 cp "$CARGO_TARGET_DIR/$target/release/folio-loader" "$out/"
 file "$out/folio-loader"
 ! readelf -d "$out/folio-loader" | grep -q NEEDED
+if [[ ${2:-} == test ]]; then
+    cargo build --release --locked --target x86_64-unknown-linux-gnu
+    python3 package.py "$out" "$out/fixture.zip"
+    python3 test-archive.py "$out/fixture.zip" "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/folio-loader"
+fi

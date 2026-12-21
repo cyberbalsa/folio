@@ -6,6 +6,14 @@ Folio runs a Linux 6.18 desktop on the first Kindle Paperwhite. Open it from KUA
 
 [Download the EY21 ZIP and checksums](https://github.com/cyberbalsa/folio/releases/tag/v0.1.0-preview.1) · [Build from source](BUILD.md) · [Licenses](THIRD_PARTY.md)
 
+<p>
+  <img alt="Home with the reading shortcut and application launcher" src="screens/home.png" width="31%">
+  <img alt="Foot terminal with the touch keyboard" src="screens/terminal.png" width="31%">
+  <img alt="Sleep timer and wake options" src="screens/sleep.png" width="31%">
+</p>
+
+*Screens captured from the ARM desktop on a simulated panel. The status bar shows host CPU and memory.*
+
 ## Before you start
 
 - First-generation Paperwhite, model **EY21**, running stock **5.6.1.1** with working KUAL and permission to run native extensions as root. KUAL is a prerequisite.

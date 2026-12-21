@@ -36,9 +36,9 @@ The result is `dist/Folio-EY21.zip`. The build needs network access for tools an
 ```sh
 bash tablet/build-arm.sh lint
 bash tablet/build-arm.sh test
-bash kual/build.sh .lab/release
+bash kual/build.sh .lab/release test
 # Requires registered qemu-arm-static binfmt and bubblewrap
 bash tablet/test-image.sh
 ```
 
-The loader build runs rustfmt, Clippy and host tests before producing the ARM executable. The image test runs the desktop against a simulated panel and exercises the package manager and return controls. On hardware start with Check installation and the five-minute trial. Verify automatic stock recovery before using the longer session.
+The loader build runs rustfmt, Clippy and host tests before producing the ARM executable. The optional test argument checks the host build of the same loader in an isolated synthetic stock filesystem. It tests battery refusal, missing calibration, a valid WBF/WRF pair, new and existing state files and a corrupt kernel. It cannot reach the hardware. The image test runs the desktop against a simulated panel and exercises the package manager and return controls. On hardware start with Check installation and the five-minute trial. Verify automatic stock recovery before using the longer session.
