@@ -7,15 +7,30 @@ trap 'rm -rf -- "$root"' EXIT
 tar -xf .lab/wayland-export/rootfs.tar -C "$root" --exclude='./dev/*'
 readelf=.lab/wayland-build/host/bin/arm-linux-readelf
 # QEMU can execute NEON even though this i.MX50 cannot. Check the ELF tags
-# separately on both graphics libraries that Buildroot configures for NEON.
-for library in "$root"/usr/lib/{libpng16.so.16,libpixman-1.so.0}; do
+# separately on graphics and PDF/image libraries that Buildroot may configure
+# for NEON.
+check_no_neon() {
+    local library=$1
+    local attrs
     attrs=$("$readelf" -A "$library")
     grep -q 'Tag_FP_arch: VFPv3' <<<"$attrs"
     if grep -q 'Tag_Advanced_SIMD_arch' <<<"$attrs"; then
         echo "Unexpected SIMD requirement in $library" >&2
         exit 1
     fi
+}
+for library in "$root"/usr/lib/{libpng16.so.16,libpixman-1.so.0}; do
+    check_no_neon "$library"
 done
+shopt -s nullglob
+for library in "$root"/usr/lib/libjpeg.so* "$root"/usr/lib/libturbojpeg.so* "$root"/usr/lib/libmupdf.so*; do
+    [[ -f $library && ! -L $library ]] || continue
+    check_no_neon "$library"
+done
+if [[ -f "$root/usr/bin/mutool" ]]; then
+    check_no_neon "$root/usr/bin/mutool"
+fi
+shopt -u nullglob
 timeout 70 podman unshare bwrap --unshare-pid --unshare-net --unshare-ipc \
     --cap-add CAP_SETGID --cap-add CAP_SETUID --cap-add CAP_CHOWN --die-with-parent \
     --bind "$root" / --tmpfs /run --tmpfs /tmp --proc /proc --dev /dev \
@@ -30,6 +45,7 @@ for pattern in monospace fixed Courier ":family=ui-monospace" "monospace:italic"
     test "$(fc-match -f "%{family[0]}" "$pattern")" = "Atkinson Hyperlegible Mono"
 done
 test "$(fc-match -f "%{family[0]}" "Atkinson Hyperlegible")" = "Atkinson Hyperlegible"
+test "$(fc-match -f "%{family[0]}" "Liberation Serif")" = "Liberation Serif"
 grep -q "font=Atkinson Hyperlegible Mono" /etc/xdg/foot/foot.ini
 test -z "${DISPLAY:-}"
 test ! -e /usr/bin/Xwayland
@@ -111,12 +127,12 @@ folioctl "{\"tap\":[285,585]}"
 sleep 3
 pidof foot
 pidof folio-keyboard
-folioctl "{\"tap\":[455,699]}"
+folioctl "{\"tap\":[568,681]}"
 sleep 1
-folioctl "{\"tap\":[198,765]}"
+folioctl "{\"tap\":[189,754]}"
 sleep 1
 snapshot typing
-folioctl "{\"tap\":[721,760]}"
+folioctl "{\"tap\":[701,827]}"
 sleep 2
 snapshot output
 grep -q "Partial " /tmp/session.log
@@ -124,6 +140,16 @@ grep -q "Partial " /tmp/session.log
 folioctl close
 sleep 2
 if pidof folio-keyboard; then exit 1; fi
+test -x /usr/bin/mutool
+test -x /usr/bin/folio-notes
+test -f /usr/share/applications/org.folio.notes.desktop
+for app in files sketch opds clock browser; do
+    test -x "/usr/bin/folio-$app"
+    test -f "/usr/share/applications/org.folio.$app.desktop"
+done
+test -d /mnt/kindle-downloads
+test -x /usr/sbin/folio-transfer
+test -f /usr/share/folio/packages/CATALOG
 folio-packages install nano
 test -x /usr/bin/nano
 test -f /usr/share/applications/org.folio.nano.desktop

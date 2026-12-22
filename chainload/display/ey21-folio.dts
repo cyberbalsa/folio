@@ -1,13 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "ey21-display.dts"
+#include <dt-bindings/input/linux-event-codes.h>
+
+/ {
+    ey21-cover {
+        compatible = "gpio-keys";
+        pinctrl-names = "default";
+        pinctrl-0 = <&pinctrl_hall>;
+
+        cover {
+            label = "EY21 cover";
+            gpios = <&gpio5 16 GPIO_ACTIVE_LOW>;
+            linux,input-type = <EV_SW>;
+            linux,code = <SW_LID>;
+            debounce-interval = <50>;
+            wakeup-source;
+        };
+    };
+};
 
 &iomuxc {
+    pinctrl_hall: hallgrp {
+        fsl,pins = <
+            MX50_PAD_SD2_WP__GPIO5_16 0x00000000
+        >;
+    };
     power_key_pins: pmicgrp {
         fsl,pins = <
             MX50_PAD_CSPI_SCLK__CSPI_SCLK 0x80000000
             MX50_PAD_CSPI_MISO__CSPI_MISO 0x80000000
             MX50_PAD_CSPI_MOSI__CSPI_MOSI 0x80000000
             MX50_PAD_CSPI_SS0__CSPI_SS0 0x80000000
+            MX50_PAD_UART1_CTS__GPIO6_8 0x1c4
         >;
     };
 };
@@ -21,5 +45,16 @@
         reg = <0>;
         spi-max-frequency = <2000000>;
         spi-cs-high;
+        interrupt-parent = <&gpio6>;
+        interrupts = <8 IRQ_TYPE_LEVEL_HIGH>;
+        wakeup-source;
+        regulators {
+            ey21_sw1: sw1 {
+                regulator-name = "ey21-sw1";
+                regulator-min-microvolt = <850000>;
+                regulator-max-microvolt = <1050000>;
+                regulator-always-on;
+            };
+        };
     };
 };

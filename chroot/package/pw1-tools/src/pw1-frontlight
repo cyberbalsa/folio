@@ -20,11 +20,12 @@ case "${1:-status}" in
         ;;
     set)
         test "$#" -eq 2
+        max=$(cat "$path/max_brightness")
         case "$2" in
             [0-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
-            *) echo 'brightness must be a decimal integer from 0 to 255' >&2; exit 2 ;;
+            *) echo "brightness must be a decimal integer from 0 to $max" >&2; exit 2 ;;
         esac
-        test "$2" -le "$(cat "$path/max_brightness")"
+        test "$2" -le "$max" || { echo "brightness must be a decimal integer from 0 to $max" >&2; exit 2; }
         lock_timer
         printf '%s\n' "$2" >"$path/brightness"
         : >"$timer"

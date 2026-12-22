@@ -1,0 +1,13 @@
+[package]
+name = "folio-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-core.workspace = true
+folio-protocol.workspace = true
+folio-eink-client = { path = "../eink-client" }
+anyhow.workspace = true
+fltk.workspace = true
+libc.workspace = true

@@ -21,7 +21,7 @@ ${CROSS_COMPILE}gcc -static -Os -Wall -Wextra -Werror -o chain-client /chainload
 cp /config/linux.config kernel/.config
 cp /build/target/{bin/busybox,lib/libc.so,lib/libgcc_s.so.1} .
 sha256sum system.sfs | cut -d' ' -f1 >folio-base
-echo 7260 >folio-seconds
+echo 0 >folio-seconds
 gcc -O2 -o /tmp/gen_init_cpio /kernel-source/usr/gen_init_cpio.c
 /tmp/gen_init_cpio /config/initramfs.list >bringup.cpio
 make -C /kernel-source O=/results/kernel -j10 olddefconfig zImage

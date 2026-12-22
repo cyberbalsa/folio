@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+Icon=/usr/share/pixmaps/folio-browser.png
+Exec=folio-browser
+TryExec=folio-browser
+Terminal=false
+Categories=Network;WebBrowser;
+X-Folio-Order=10

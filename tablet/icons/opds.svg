@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 120 120">
+<rect x="3" y="3" width="114" height="114" rx="27" fill="#fff" stroke="#151515" stroke-width="4"/>
+<path d="M35 55H84C91 55 96 49 96 43C96 37 91 32 84 32C81 24 72 19 63 20C54 21 48 27 46 34C43 33 40 33 37 34C30 36 25 42 26 48C27 52 31 55 35 55Z M24 64H48L60 70L72 64H96V94H72L60 100L48 94H24Z M60 70V100 M34 76H47 M73 76H86 M34 85H47 M73 85H86" fill="none" stroke="#151515" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

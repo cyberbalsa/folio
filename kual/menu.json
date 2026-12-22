@@ -4,9 +4,10 @@
       "name": "Folio",
       "priority": 0,
       "items": [
+        { "name": "Start Folio", "action": "./folio-loader", "params": "start" },
         { "name": "Check installation", "action": "./folio-loader", "params": "check" },
-        { "name": "Try Folio (5 minutes)", "action": "./folio-loader", "params": "trial" },
-        { "name": "Start Folio (up to 2 hours)", "action": "./folio-loader", "params": "start" }
+        { "name": "Enable Folio on boot", "action": "./folio-loader", "params": "autoboot-on" },
+        { "name": "Disable Folio on boot", "action": "./folio-loader", "params": "autoboot-off" }
       ]
     }
   ]

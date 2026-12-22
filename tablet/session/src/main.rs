@@ -31,6 +31,38 @@ fn main() -> Result<()> {
     }
     let here = paths::runtime()?;
     if env::var_os("FOLIO_PANEL").is_some() {
+        let _ = Command::new("ip")
+            .args(["link", "set", "lo", "up"])
+            .status();
+        // Merge pre-installed modular app metadata when an older data.ext4 overlay masks /var/lib/opkg/status.
+        if let Ok(seed) = fs::read_to_string("/usr/share/folio/packages/status.seed") {
+            let status_path = Path::new("/var/lib/opkg/status");
+            let current = fs::read_to_string(status_path).unwrap_or_default();
+            let mut merged = current.clone();
+            let mut changed = false;
+            for stanza in seed.split("\n\n").filter(|s| !s.trim().is_empty()) {
+                if let Some(pkg) = stanza
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Package: ").map(str::trim))
+                {
+                    let marker = format!("Package: {pkg}\n");
+                    if !current.contains(&marker) && Path::new("/usr/bin").join(pkg).is_file() {
+                        if !merged.is_empty() && !merged.ends_with("\n\n") {
+                            if !merged.ends_with('\n') {
+                                merged.push('\n');
+                            }
+                            merged.push('\n');
+                        }
+                        merged.push_str(stanza.trim_end());
+                        merged.push_str("\n\n");
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let _ = fs::write(status_path, merged);
+            }
+        }
         let setting =
             fs::read_to_string(paths::config().join("folio/clean-every")).unwrap_or_default();
         let interval = match setting.trim() {
@@ -46,6 +78,7 @@ fn main() -> Result<()> {
         here.clone(),
         paths::data().join("applications"),
         paths::data().join("folio/books"),
+        paths::data().join("folio/notes"),
         paths::state(),
         paths::config(),
         paths::root("XDG_CACHE_HOME", ".cache"),

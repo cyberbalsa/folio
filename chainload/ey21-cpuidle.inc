@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* i.MX50 has no arm_pm_idle callback for the i.MX51/53 SRPG driver.
- * Expose the same ARM WFI used by arch_cpu_idle() to Linux CPUIdle.
- * Advertise no unqualified retention, rail switching or STOP states.
+/* Fallback ARM WFI CPUIdle driver when CONFIG_PM is disabled.
+ * When CONFIG_PM is enabled, imx50_pm_init() registers imx5_cpuidle (SRPG).
  */
-#if IS_ENABLED(CONFIG_CPU_IDLE)
+#if IS_ENABLED(CONFIG_CPU_IDLE) && !IS_ENABLED(CONFIG_PM)
 #include <linux/cpuidle.h>
 #include <linux/of.h>
 #include <asm/cpuidle.h>

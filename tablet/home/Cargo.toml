@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 folio-core.workspace = true
+folio-protocol.workspace = true
 anyhow.workspace = true
 fltk.workspace = true
 freedesktop-desktop-entry = {version="0.8.4",default-features=false}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Catalog
+Icon=/usr/share/pixmaps/folio-opds.png
+Exec=folio-opds
+TryExec=folio-opds
+Terminal=false
+Categories=Network;Utility;
+X-Folio-Order=8

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Clock
+Icon=/usr/share/pixmaps/folio-clock.png
+Exec=folio-clock
+TryExec=folio-clock
+Terminal=false
+Categories=Utility;
+X-Folio-Order=9

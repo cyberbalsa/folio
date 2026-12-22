@@ -1,5 +1,5 @@
 [workspace]
-members = ["boot", "core", "home", "panel", "reader", "packages", "session", "settings", "compositor", "status", "navigation", "keyboard", "protocol", "refresh", "eink-client", "wake"]
+members = ["boot", "core", "home", "panel", "reader", "packages", "session", "settings", "compositor", "status", "navigation", "keyboard", "protocol", "refresh", "eink-client", "wake", "notes", "files", "sketch", "opds", "clock", "browser"]
 resolver = "3"
 
 [workspace.package]

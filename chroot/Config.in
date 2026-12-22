@@ -1,3 +1,4 @@
 menu "Paperwhite userspace"
 source "$BR2_EXTERNAL_PW1_USERSPACE_PATH/package/pw1-tools/Config.in"
+source "$BR2_EXTERNAL_PW1_USERSPACE_PATH/package/netsurf-folio/Config.in"
 endmenu

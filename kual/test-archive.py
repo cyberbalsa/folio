@@ -44,14 +44,34 @@ def test(archive: Path, root: Path, loader: Path) -> None:
 
     with zipfile.ZipFile(archive) as z:
         z.extractall(root / "mnt/us")
-    # Copy only the native loader's runtime libraries into the test tree.
-    for line in subprocess.check_output(["ldd", str(loader)], text=True).splitlines():
-        library = line.split("=>")[-1].strip().split()[0]
-        if library.startswith("/"):
-            dest = root / library.lstrip("/")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(library, dest)
-    shutil.copy2(loader, root / "mnt/us/extensions/folio/folio-loader")
+    # Copy only the native loader's (and stub shell's) runtime libraries into the test tree.
+    def install_binary(src: Path, dest_rel: str) -> None:
+        ldd = subprocess.run(
+            ["ldd", str(src)],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        for line in ldd.stdout.splitlines():
+            library = line.split("=>")[-1].strip().split()[0]
+            if library.startswith("/"):
+                dest = root / library.lstrip("/")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.exists():
+                    shutil.copy2(library, dest)
+        target = root / dest_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target)
+
+    install_binary(loader, "mnt/us/extensions/folio/folio-loader")
+    install_binary(Path("/bin/sh"), "bin/sh")
+    (root / "tmp").mkdir(parents=True, exist_ok=True)
+    (root / "etc/upstart").mkdir(parents=True, exist_ok=True)
+    sys_log = root / "tmp/sys.log"
+    for rel, label in (("usr/sbin/mntroot", "mntroot"), ("sbin/initctl", "initctl")):
+        stub = file(rel, f"#!/bin/sh\necho \"{label} $*\" >> /tmp/sys.log\n".encode())
+        stub.chmod(0o755)
     (root / "dev/shm").mkdir(parents=True)
     file("proc/board_id", b"00A16")
     file("proc/cpuinfo", b"Hardware : Amazon.com MX50 YOSHIME Board\n")
@@ -67,10 +87,10 @@ def test(archive: Path, root: Path, loader: Path) -> None:
     file("proc/modules", b"g_file_storage 0\narcotg_udc_yoshime 0\n")
     file("proc/kallsyms", b"c0010000 T kallsyms_lookup_name\n")
     batt = file(
-        "sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity", b"49%"
+        "sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity", b"19%"
     )
-    run("check", "charge to at least 50%")
-    batt.write_bytes(b"80%")
+    run("check", "charge to at least 20%")
+    batt.write_bytes(b"20%")
     mv = file("sys/bus/i2c/devices/1-0068/papyrus_vcom_voltage", b"0")
     run("check", "check panel calibration")
     mv.write_bytes(b"1600")
@@ -88,6 +108,9 @@ def test(archive: Path, root: Path, loader: Path) -> None:
     state = root / "mnt/us/folio/data.ext4"
     if state.exists():
         raise RuntimeError("check created state")
+    bdata = root / "mnt/us/folio/firmware/bdata.bin"
+    if bdata.exists():
+        raise RuntimeError("unexpected radio calibration without stock files")
     run("test-boot", "preparing storage")
     with (
         gzip_open(root / "mnt/us/extensions/folio/bin/data.ext4.gz") as expected,
@@ -99,12 +122,88 @@ def test(archive: Path, root: Path, loader: Path) -> None:
         ):
             raise RuntimeError("seed mismatch")
     print("PASS new state matches seed")
+    file(
+        "opt/ar6k/target/AR6003/hw2.1.1/bin/yoshime3/celeste/wfo/AR6003_wfo_calfile.bin",
+        bytes([0x33]) * 1792,
+    )
+    file("proc/mac_addr", b"021122334455\n")
+    run("boot", "Folio stopped")
+    staged = bdata.read_bytes()
+    if len(staged) != 1792 or staged[0x16:0x1C] != bytes.fromhex("021122334455"):
+        raise RuntimeError("radio calibration MAC mismatch")
+    checksum = 0xFFFF
+    for (word,) in struct.iter_unpack("<H", staged[:1024]):
+        checksum ^= word
+    if checksum != 0:
+        raise RuntimeError("radio calibration checksum mismatch")
+    print("PASS untimed boot and optional radio calibration staged")
+
+    # Autoboot enable/disable round trip (with stale skip flag cleanup).
+    enabled_flag = root / "mnt/us/folio/autoboot.enabled"
+    skip_flag = root / "mnt/us/folio/autoboot.skip"
+    upstart_job = root / "etc/upstart/folio-autoboot.conf"
+    skip_flag.write_bytes(b"skip\n")
+    run(
+        "autoboot-on",
+        "Folio boot enabled (delete folio/autoboot.enabled over USB to cancel)",
+        True,
+    )
+    if enabled_flag.read_bytes() != b"enabled\n":
+        raise RuntimeError("autoboot.enabled mismatch")
+    if skip_flag.exists():
+        raise RuntimeError("stale autoboot.skip not removed")
+    job_text = upstart_job.read_text()
+    if (
+        "\r" in job_text
+        or (upstart_job.stat().st_mode & 0o777) != 0o644
+        or "exec /mnt/us/extensions/folio/folio-loader boot >/dev/null 2>&1"
+        not in job_text
+    ):
+        raise RuntimeError("unexpected folio-autoboot.conf")
+    if sys_log.read_text().splitlines() != [
+        "mntroot rw",
+        "initctl reload-configuration",
+        "mntroot ro",
+    ]:
+        raise RuntimeError(f"unexpected autoboot-on sys calls: {sys_log.read_text()}")
+    print("PASS autoboot-on")
+
+    sys_log.unlink()
+    skip_flag.write_bytes(b"skip\n")
+    run("autoboot-off", "Folio boot disabled - Kindle will boot stock", True)
+    if enabled_flag.exists() or skip_flag.exists() or upstart_job.exists():
+        raise RuntimeError("autoboot-off left files behind")
+    if sys_log.read_text().splitlines() != [
+        "mntroot rw",
+        "initctl reload-configuration",
+        "mntroot ro",
+    ]:
+        raise RuntimeError(f"unexpected autoboot-off sys calls: {sys_log.read_text()}")
+    sys_log.unlink()
+    run("autoboot-off", "Folio boot disabled - Kindle will boot stock", True)
+    if sys_log.exists():
+        raise RuntimeError("idempotent autoboot-off remounted root")
+    print("PASS autoboot-off")
+
+    # Allow boot/check without stock USB gadget modules loaded (e.g. USBNet or no USB).
+    file("proc/modules", b"g_ether 0\narcotg_udc_yoshime 0\n")
+    run("check", "Folio ready", True)
+    file("proc/modules", b"")
+    run("check", "Folio ready", True)
+    file("proc/modules", b"g_file_storage 0\narcotg_udc_yoshime 0\n")
+
     state.write_bytes(b"protect me" * 200)
     run("check", "unexpected existing data.ext4")
     if state.read_bytes() != b"protect me" * 200:
         raise RuntimeError("existing data changed")
     (root / "mnt/us/extensions/folio/bin/kernel").write_bytes(b"corrupt")
     run("check", "damaged kernel")
+    run("autoboot-on", "damaged kernel")
+    if enabled_flag.exists() or upstart_job.exists() or sys_log.exists():
+        raise RuntimeError("autoboot-on modified system despite failed check")
+    batt.write_bytes(b"5%")
+    run("autoboot-off", "Folio boot disabled - Kindle will boot stock", True)
+    print("PASS autoboot safety checks")
 
 
 if __name__ == "__main__":

@@ -8,3 +8,4 @@ license.workspace = true
 anyhow.workspace = true
 folio-core.workspace = true
 fltk.workspace = true
+libc.workspace = true

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Icon=/usr/share/pixmaps/folio-notes.png
+Exec=folio-notes
+TryExec=folio-notes
+Terminal=false
+Categories=Utility;
+X-Folio-Order=5

@@ -1,0 +1,83 @@
+#!/bin/sh
+# Local Wi-Fi book and note transfer server using BusyBox httpd.
+set -eu
+
+PORT="${FOLIO_TRANSFER_PORT:-8080}"
+WWW="${FOLIO_TRANSFER_WWW:-/usr/share/folio/www}"
+PIDFILE="${FOLIO_TRANSFER_PID:-/run/folio-transfer.pid}"
+
+wlan_ip() {
+    ip -4 -o addr show dev wlan0 2>/dev/null \
+        | awk '{split($4, a, "/"); print a[1]; exit}'
+}
+
+server_url() {
+    ip=$(wlan_ip || true)
+    if [ -n "$ip" ]; then
+        printf 'http://%s:%s\n' "$ip" "$PORT"
+    else
+        printf 'http://127.0.0.1:%s\n' "$PORT"
+    fi
+}
+
+is_running() {
+    [ -s "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/$pid/cmdline" ]; then
+        tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'httpd' || return 1
+    fi
+    return 0
+}
+
+case "${1:-status}" in
+    start)
+        if is_running; then
+            server_url
+            exit 0
+        fi
+        rm -f "$PIDFILE"
+        test -d "$WWW"
+        mkdir -p "$(dirname "$PIDFILE")"
+        busybox httpd -f -p "$PORT" -h "$WWW" -M 8 -K 120 </dev/null >/dev/null 2>&1 &
+        pid=$!
+        printf '%s\n' "$pid" >"$PIDFILE"
+        sleep 1
+        if ! is_running; then
+            rm -f "$PIDFILE"
+            echo "folio-transfer: httpd failed to start on port $PORT" >&2
+            exit 1
+        fi
+        server_url
+        ;;
+    stop)
+        if is_running; then
+            pid=$(cat "$PIDFILE")
+            kill "$pid" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 5 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 1
+                i=$((i + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$PIDFILE"
+        ;;
+    status)
+        if is_running; then
+            printf 'running %s\n' "$(server_url)"
+        else
+            rm -f "$PIDFILE"
+            printf 'stopped\n'
+        fi
+        ;;
+    *)
+        echo 'usage: folio-transfer [start|stop|status]' >&2
+        exit 2
+        ;;
+esac

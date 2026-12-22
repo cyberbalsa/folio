@@ -6,6 +6,7 @@ mod shell;
 use anyhow::{Context, Result};
 use folio_panel::Panel;
 use folio_protocol::Command;
+use folio_wake::{WakeEvent, WakeMonitor};
 use shell::Window;
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
@@ -31,7 +32,7 @@ use smithay::{
 use std::{
     fs,
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::net::UnixDatagram,
     },
     process::Child,
@@ -47,6 +48,32 @@ use wayland_server::{
 #[derive(Default)]
 struct ClientState(CompositorClientState);
 impl ClientData for ClientState {}
+pub(crate) struct Saver {
+    pub(crate) child: Child,
+    pidfd: Option<OwnedFd>,
+}
+impl Saver {
+    pub(crate) fn new(child: Child) -> Self {
+        let pidfd = open_pidfd(child.id());
+        Self { child, pidfd }
+    }
+    fn fd(&self) -> i32 {
+        self.pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: SYS_pidfd_open with flags=0 returns a new CLOEXEC fd for pid or -1 on error.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+    if fd >= 0 {
+        // SAFETY: fd was just returned by pidfd_open and is exclusively owned here.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    } else {
+        None
+    }
+}
+
 struct App {
     compositor: CompositorState,
     shell: XdgShellState,
@@ -61,7 +88,9 @@ struct App {
     dirty: bool,
     last_input: Instant,
     idle: Option<Duration>,
-    saver: Option<Child>,
+    saver: Option<Saver>,
+    wake_deadline: Option<Instant>,
+    last_wake: Option<Instant>,
     started: Instant,
     capture: bool,
 }
@@ -74,6 +103,24 @@ impl App {
         } else {
             self.active().map_or(eink::Intent::Automatic, |w| w.intent)
         }
+    }
+    fn reap_saver(&mut self) -> Result<()> {
+        if let Some(saver) = self.saver.as_mut() {
+            if saver.child.try_wait()?.is_some() {
+                self.saver = None;
+                self.wake_deadline = None;
+                self.last_input = Instant::now();
+                self.last_wake = Some(Instant::now());
+            } else if self.wake_deadline.is_some_and(|t| t <= Instant::now()) {
+                let _ = saver.child.kill();
+                let _ = saver.child.wait();
+                self.saver = None;
+                self.wake_deadline = None;
+                self.last_input = Instant::now();
+                self.last_wake = Some(Instant::now());
+            }
+        }
+        Ok(())
     }
 }
 impl BufferHandler for App {
@@ -146,16 +193,19 @@ fn timeout() -> Option<Duration> {
     let n = folio_core::sleep_minutes();
     (n != 0).then(|| Duration::from_secs(u64::from(n) * 60))
 }
-fn wait(fds: [i32; 4], next: Option<Instant>) -> Result<[bool; 4]> {
+fn wait<const N: usize>(fds: [i32; N], next: Option<Instant>) -> Result<[libc::c_short; N]> {
     let mut items = fds.map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     });
     let ms = next.map_or(-1, |t| {
-        t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1
+        t.saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128 - 1) as i32
+            + 1
     });
-    // SAFETY: all entries refer to live descriptors or -1 for absent evdev.
+    // SAFETY: all entries refer to live descriptors or -1 for absent evdev/pipes.
     let rc = unsafe { libc::poll(items.as_mut_ptr(), items.len() as _, ms) };
     if rc < 0 {
         let e = std::io::Error::last_os_error();
@@ -163,13 +213,7 @@ fn wait(fds: [i32; 4], next: Option<Instant>) -> Result<[bool; 4]> {
             return Err(e.into());
         }
     }
-    anyhow::ensure!(
-        !items
-            .iter()
-            .any(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0),
-        "device disconnected"
-    );
-    Ok(items.map(|fd| fd.revents & libc::POLLIN != 0))
+    Ok(items.map(|fd| fd.revents))
 }
 fn main() -> Result<()> {
     let mut display = Display::<App>::new()?;
@@ -214,10 +258,13 @@ fn main() -> Result<()> {
         last_input: Instant::now(),
         idle: timeout(),
         saver: None,
+        wake_deadline: None,
+        last_wake: None,
         started: Instant::now(),
         capture: false,
     };
     let mut panel = Panel::open()?;
+    let mut wake = WakeMonitor::open();
     let mut output = render::Canvas::new()?;
     let mut keyboard: Option<Child> = None;
     let mut deadline = None;
@@ -225,38 +272,64 @@ fn main() -> Result<()> {
     let here = folio_core::runtime()?;
     fs::write(here.join("started"), "wayland-0")?;
     loop {
-        if let Some(child) = app.saver.as_mut()
-            && child.try_wait()?.is_some()
-        {
-            app.saver = None;
-            app.last_input = Instant::now();
-        }
-        let sleep = if app.saver.is_some() {
-            Some(Instant::now() + Duration::from_secs(2))
+        app.reap_saver()?;
+        let saver_fd = app.saver.as_ref().map_or(-1, Saver::fd);
+        let sleep = if let Some(saver) = app.saver.as_ref() {
+            saver
+                .pidfd
+                .is_none()
+                .then(|| Instant::now() + Duration::from_secs(2))
         } else {
             app.idle.map(|d| app.last_input + d)
         };
-        let next = deadline.into_iter().chain(sleep).min();
-        let ready = wait(
+        let next = deadline
+            .into_iter()
+            .chain(sleep)
+            .chain(app.wake_deadline)
+            .min();
+        let revents = wait(
             [
                 listener.as_fd().as_raw_fd(),
                 display.as_fd().as_raw_fd(),
                 socket.as_raw_fd(),
                 panel.input_fd(),
+                panel.completion_fd(),
+                wake.power_fd(),
+                wake.cover_fd(),
+                saver_fd,
             ],
             next,
         )?;
-        if ready[0] {
+        let err_mask = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+        anyhow::ensure!(
+            !revents[..5].iter().any(|r| r & err_mask != 0),
+            "device disconnected"
+        );
+        if revents[5] & err_mask != 0 {
+            wake.drop_power();
+        }
+        if revents[6] & err_mask != 0 {
+            wake.drop_cover();
+        }
+        if revents[7] != 0 {
+            app.reap_saver()?;
+            if revents[7] & err_mask != 0
+                && let Some(saver) = app.saver.as_mut()
+            {
+                saver.pidfd = None;
+            }
+        }
+        if revents[0] & libc::POLLIN != 0 {
             while let Some(stream) = listener.accept()? {
                 display
                     .handle()
                     .insert_client(stream, Arc::new(ClientState::default()))?;
             }
         }
-        if ready[1] {
+        if revents[1] & libc::POLLIN != 0 {
             display.dispatch_clients(&mut app)?;
         }
-        if ready[2] {
+        if revents[2] & libc::POLLIN != 0 {
             let mut buf = [0; 257];
             while let Ok(n) = socket.recv(&mut buf) {
                 if let Ok(command) = folio_protocol::decode(&buf[..n]) {
@@ -264,13 +337,41 @@ fn main() -> Result<()> {
                 }
             }
         }
-        if ready[3] {
+        if revents[3] & libc::POLLIN != 0 {
             for event in panel.input()? {
                 app.pointer(event);
             }
         }
+        if revents[4] & libc::POLLIN != 0 {
+            panel.drain_completions()?;
+        }
+        if (revents[5] | revents[6]) & libc::POLLIN != 0 {
+            for event in wake.poll_events() {
+                match event {
+                    WakeEvent::PowerPress
+                        if app.saver.is_none()
+                            && app
+                                .last_wake
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) =>
+                    {
+                        app.control(Command::Sleep);
+                    }
+                    WakeEvent::CoverClosed if app.saver.is_none() => {
+                        app.control(Command::Sleep);
+                    }
+                    WakeEvent::PowerPress | WakeEvent::CoverOpened if app.saver.is_some() => {
+                        app.wake_saver();
+                    }
+                    _ => {}
+                }
+            }
+        }
         if app.saver.is_none() && app.idle.is_some_and(|d| app.last_input.elapsed() >= d) {
-            app.control(Command::Sleep);
+            if folio_core::usb_plugged_in() {
+                app.last_input = Instant::now();
+            } else {
+                app.control(Command::Sleep);
+            }
         }
         // Keep the keyboard's toolkit, font cache and buffers out of the
         // reading session. Relaunch on demand, including after a client exit.
@@ -303,8 +404,9 @@ fn main() -> Result<()> {
         if deadline.is_some_and(|t| t <= Instant::now()) {
             deadline = None;
             app.dirty = false;
-            output.draw(&mut app, &mut panel)?;
-            earliest = Instant::now() + Duration::from_millis(100);
+            if output.draw(&mut app, &mut panel)? {
+                earliest = Instant::now() + Duration::from_millis(100);
+            }
         }
         if app.capture && deadline.is_none() {
             let _ = panel.capture(&here.join("screen.pgm"));

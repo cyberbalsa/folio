@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Folio Wi-Fi Transfer</title>
+<style>
+  :root {
+    --bg: #f6f5f1;
+    --card: #ffffff;
+    --ink: #171717;
+    --muted: #5a5a55;
+    --border: #d8d5cc;
+    --accent: #171717;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 16px 40px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.45;
+  }
+  main {
+    max-width: 640px;
+    margin: 0 auto;
+  }
+  header {
+    margin-bottom: 20px;
+    border-bottom: 2px solid var(--ink);
+    padding-bottom: 12px;
+  }
+  h1 {
+    margin: 0 0 4px;
+    font-size: 1.5rem;
+    letter-spacing: -0.02em;
+  }
+  .sub {
+    margin: 0;
+    color: var(--muted);
+    font-size: 0.92rem;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  h2 {
+    margin: 0 0 10px;
+    font-size: 1.05rem;
+  }
+  .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  input[type="file"] {
+    flex: 1 1 220px;
+    font-size: 0.95rem;
+  }
+  button {
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    padding: 10px 16px;
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.secondary {
+    background: #fff;
+    color: var(--ink);
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  #status {
+    min-height: 1.4em;
+    margin: 0 0 14px;
+    font-size: 0.92rem;
+    font-weight: 500;
+  }
+  .ok { color: #165b33; }
+  .err { color: #9c1f1f; }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-top: 1px solid #eceae2;
+    font-size: 0.94rem;
+    word-break: break-word;
+  }
+  li:first-child { border-top: 0; }
+  .meta {
+    color: var(--muted);
+    white-space: nowrap;
+    font-size: 0.85rem;
+  }
+  .empty {
+    color: var(--muted);
+    font-size: 0.92rem;
+    margin: 0;
+  }
+  .list-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .list-head h2 { margin: 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Folio Wi-Fi Transfer</h1>
+    <p class="sub">Send books (.epub, .pdf, .txt, .cbz) or notes (.md, .txt) over local Wi-Fi. Max 32 MiB per file.</p>
+  </header>
+
+  <div id="status" role="status" aria-live="polite"></div>
+
+  <section class="card">
+    <h2>Upload Book</h2>
+    <div class="row">
+      <input id="book-file" type="file" accept=".epub,.pdf,.txt,.cbz">
+      <button id="book-btn" type="button">Send Book</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Upload Note</h2>
+    <div class="row">
+      <input id="note-file" type="file" accept=".md,.txt">
+      <button id="note-btn" type="button">Send Note</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="list-head">
+      <h2>Books</h2>
+      <button id="refresh-btn" class="secondary" type="button">Refresh</button>
+    </div>
+    <ul id="books-list"></ul>
+    <p id="books-empty" class="empty">No books found.</p>
+  </section>
+
+  <section class="card">
+    <h2>Notes</h2>
+    <ul id="notes-list"></ul>
+    <p id="notes-empty" class="empty">No notes found.</p>
+  </section>
+</main>
+<script>
+(function () {
+  var MAX_BYTES = 33554432;
+  var statusEl = document.getElementById("status");
+  var bookInput = document.getElementById("book-file");
+  var noteInput = document.getElementById("note-file");
+  var bookBtn = document.getElementById("book-btn");
+  var noteBtn = document.getElementById("note-btn");
+  var refreshBtn = document.getElementById("refresh-btn");
+
+  function setStatus(text, kind) {
+    statusEl.textContent = text;
+    statusEl.className = kind || "";
+  }
+
+  function formatSize(bytes) {
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MiB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KiB";
+    return bytes + " B";
+  }
+
+  function renderList(listId, emptyId, items) {
+    var list = document.getElementById(listId);
+    var empty = document.getElementById(emptyId);
+    list.innerHTML = "";
+    if (!items || items.length === 0) {
+      empty.style.display = "block";
+      return;
+    }
+    empty.style.display = "none";
+    items.forEach(function (item) {
+      var li = document.createElement("li");
+      var name = document.createElement("span");
+      name.textContent = item.name;
+      var meta = document.createElement("span");
+      meta.className = "meta";
+      meta.textContent = formatSize(item.size);
+      li.appendChild(name);
+      li.appendChild(meta);
+      list.appendChild(li);
+    });
+  }
+
+  function loadLibrary() {
+    fetch("/cgi-bin/upload.cgi", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data.ok) throw new Error(data.error || "Unable to list files");
+        renderList("books-list", "books-empty", data.books);
+        renderList("notes-list", "notes-empty", data.notes);
+      })
+      .catch(function (err) {
+        setStatus("Could not load library: " + err.message, "err");
+      });
+  }
+
+  function uploadFile(input, target, allowed, btn) {
+    var file = input.files && input.files[0];
+    if (!file) {
+      setStatus("Choose a file first.", "err");
+      return;
+    }
+    var dot = file.name.lastIndexOf(".");
+    var ext = dot > 0 ? file.name.slice(dot + 1).toLowerCase() : "";
+    if (allowed.indexOf(ext) === -1) {
+      setStatus("Unsupported file type: ." + (ext || "(none)"), "err");
+      return;
+    }
+    if (file.size === 0 || file.size > MAX_BYTES) {
+      setStatus("File must be between 1 byte and 32 MiB.", "err");
+      return;
+    }
+    btn.disabled = true;
+    setStatus("Uploading " + file.name + "...", "");
+    var url = "/cgi-bin/upload.cgi?name=" + encodeURIComponent(file.name) + "&target=" + encodeURIComponent(target);
+    fetch(url, { method: "POST", body: file })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data.ok) throw new Error(data.error || "Upload failed");
+        setStatus("Saved " + data.name + " (" + formatSize(data.size) + ")", "ok");
+        input.value = "";
+        loadLibrary();
+      })
+      .catch(function (err) {
+        setStatus("Upload error: " + err.message, "err");
+      })
+      .finally(function () {
+        btn.disabled = false;
+      });
+  }
+
+  bookBtn.addEventListener("click", function () {
+    uploadFile(bookInput, "book", ["epub", "pdf", "txt", "cbz"], bookBtn);
+  });
+  noteBtn.addEventListener("click", function () {
+    uploadFile(noteInput, "note", ["md", "txt"], noteBtn);
+  });
+  refreshBtn.addEventListener("click", loadLibrary);
+  loadLibrary();
+})();
+</script>
+</body>
+</html>

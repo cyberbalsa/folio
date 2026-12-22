@@ -20,10 +20,20 @@ use smithay::{
 };
 use std::time::{Duration, Instant};
 
+const RECIPE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedRecipe {
+    app: Option<folio_refresh::Name>,
+    profile: Option<folio_refresh::Name>,
+    resolved_at: Instant,
+    recipe: folio_refresh::Recipe,
+}
+
 pub struct Canvas {
     renderer: PixmanRenderer,
     image: Image<'static, 'static>,
     last_clean: Option<Instant>,
+    recipe_cache: Option<CachedRecipe>,
 }
 impl Canvas {
     pub fn new() -> Result<Self> {
@@ -33,9 +43,34 @@ impl Canvas {
             renderer,
             image,
             last_clean: None,
+            recipe_cache: None,
         })
     }
-    pub fn draw(&mut self, app: &mut App, panel: &mut Panel) -> Result<()> {
+
+    fn resolve_recipe(
+        &mut self,
+        app: Option<folio_refresh::Name>,
+        profile: Option<folio_refresh::Name>,
+    ) -> folio_refresh::Recipe {
+        if let Some(cached) = &self.recipe_cache
+            && cached.app == app
+            && cached.profile == profile
+            && cached.resolved_at.elapsed() < RECIPE_CACHE_TTL
+        {
+            return cached.recipe.clone();
+        }
+        let recipe = folio_refresh::resolve(app.as_ref(), profile.as_ref());
+        self.recipe_cache = Some(CachedRecipe {
+            app,
+            profile,
+            resolved_at: Instant::now(),
+            recipe: recipe.clone(),
+        });
+        recipe
+    }
+
+    pub fn draw(&mut self, app: &mut App, panel: &mut Panel) -> Result<bool> {
+        let mut presented = false;
         let layers = app.layers();
         if !layers.is_empty() {
             let size = (758, 1024).into();
@@ -80,8 +115,9 @@ impl Canvas {
                 .last()
                 .filter(|w| w.role.content() && !app.clean && !editing);
             let turn = window.map_or(0, |w| w.updates.get().wrapping_add(1));
-            let recipe = window
-                .map(|w| folio_refresh::resolve(w.app_id().as_ref(), w.profile.as_ref()))
+            let recipe_key = window.map(|w| (w.app_id(), w.profile.clone()));
+            let recipe = recipe_key
+                .map(|(app_id, profile)| self.resolve_recipe(app_id, profile))
                 .filter(|r| r.applies(turn));
             if let Some(clean) = panel.present(
                 rgb,
@@ -96,6 +132,7 @@ impl Canvas {
                 },
                 recipe.as_ref(),
             )? {
+                presented = true;
                 if let Some(w) = window {
                     w.updates.set(turn);
                 }
@@ -111,7 +148,7 @@ impl Canvas {
         for w in &app.windows {
             frames(w.surface(), app.started.elapsed().as_millis() as u32);
         }
-        Ok(())
+        Ok(presented)
     }
 }
 fn frames(surface: &WlSurface, t: u32) {

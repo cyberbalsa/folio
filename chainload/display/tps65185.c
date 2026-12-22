@@ -64,8 +64,73 @@ struct tps65185_data {
 	struct gpio_desc *vcom_ctrl_gpio;
 	struct gpio_desc *wakeup_gpio;
 	struct completion pgood_completion;
+	struct mutex wake_lock;
+	bool awake;
+	bool rails_active;
+	int vcom_sel;
 	int pgood_irq;
 };
+
+static int tps65185_write_vcom_locked(struct tps65185_data *data, unsigned int selector)
+{
+	int ret;
+
+	lockdep_assert_held(&data->wake_lock);
+	ret = regmap_update_bits(data->regmap, TPS65185_REG_VCOM2, BIT(0), selector >> 8);
+	if (ret < 0)
+		return ret;
+	return regmap_write(data->regmap, TPS65185_REG_VCOM1, selector & 0xFF);
+}
+
+static int tps65185_ensure_awake_locked(struct tps65185_data *data)
+{
+	int ret, attempt;
+
+	lockdep_assert_held(&data->wake_lock);
+	if (!data->wakeup_gpio || data->awake)
+		return 0;
+
+	gpiod_set_value_cansleep(data->wakeup_gpio, 1);
+	usleep_range(2000, 3500);
+	regcache_mark_dirty(data->regmap);
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		ret = regmap_update_bits(data->regmap, TPS65185_REG_INT_EN2,
+					 TPS65185_EOCEN, 0);
+		if (!ret) {
+			/* WAKEUP LOW resets volatile VCOM1/VCOM2 to POR (1.25 V).
+			 * Restore the calibrated selector transparently because
+			 * regulator core skips duplicate set_voltage() calls.
+			 */
+			if (data->vcom_sel >= 0) {
+				ret = tps65185_write_vcom_locked(data, data->vcom_sel);
+				if (ret)
+					break;
+			}
+			data->awake = true;
+			return 0;
+		}
+		usleep_range(1000, 2000);
+	}
+
+	dev_err(data->dev, "failed to wake TPS65185: %d\n", ret);
+	gpiod_set_value_cansleep(data->wakeup_gpio, 0);
+	return ret;
+}
+
+static void tps65185_enter_sleep_locked(struct tps65185_data *data)
+{
+	lockdep_assert_held(&data->wake_lock);
+	if (!data->wakeup_gpio || !data->awake || data->rails_active)
+		return;
+
+	/* Clear V3P3_EN and force STANDBY before dropping WAKEUP into SLEEP. */
+	if (regmap_write(data->regmap, TPS65185_REG_ENABLE,
+			 TPS65185_ENABLE_STANDBY))
+		dev_warn(data->dev, "failed to clear ENABLE before SLEEP\n");
+	gpiod_set_value_cansleep(data->wakeup_gpio, 0);
+	data->awake = false;
+}
 
 static const struct hwmon_channel_info *tps65185_info[] = {
 	HWMON_CHANNEL_INFO(chip, HWMON_C_REGISTER_TZ),
@@ -78,25 +143,43 @@ static DEFINE_MUTEX(temperature_lock);
 
 int ey21_read_temperature(struct regmap *map, int *degrees_c)
 {
+	struct device *dev = regmap_get_device(map);
+	struct tps65185_data *data = dev ? dev_get_drvdata(dev) : NULL;
+	bool was_awake = true;
 	unsigned int val;
 	int ret;
 
 	guard(mutex)(&temperature_lock);
+	if (data) {
+		mutex_lock(&data->wake_lock);
+		was_awake = data->awake;
+		ret = tps65185_ensure_awake_locked(data);
+		if (ret) {
+			mutex_unlock(&data->wake_lock);
+			return ret;
+		}
+	}
 	ret = regmap_update_bits(map, TPS65185_REG_TMST1,
 				 TPS65185_READ_THERM, TPS65185_READ_THERM);
 	if (ret)
-		return ret;
+		goto out;
 	/* TPS65185 section 8.3.11.3 permits CONV_END polling without nINT. */
 	ret = regmap_read_poll_timeout(map, TPS65185_REG_TMST1, val,
 				       val & TPS65185_CONV_END, 1000, 200000);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = regmap_read(map, TPS65185_REG_TMST_VALUE, &val);
 	if (ret)
-		return ret;
+		goto out;
 	*degrees_c = (s8)val;
-	return 0;
+out:
+	if (data) {
+		if (!was_awake && !data->rails_active)
+			tps65185_enter_sleep_locked(data);
+		mutex_unlock(&data->wake_lock);
+	}
+	return ret;
 }
 
 static int tps65185_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
@@ -134,9 +217,11 @@ static bool tps65185_volatile_reg(struct device *dev, unsigned int reg)
 	switch (reg) {
 	case TPS65185_REG_TMST_VALUE:
 	case TPS65185_REG_ENABLE:
+	case TPS65185_REG_VADJ:
 	case TPS65185_REG_PG:
 	case TPS65185_REG_VCOM1:
 	case TPS65185_REG_VCOM2:
+	case TPS65185_REG_INT_EN2:
 	case TPS65185_REG_INT1:
 	case TPS65185_REG_INT2:
 	case TPS65185_REG_TMST1:
@@ -154,25 +239,89 @@ static const struct regmap_config regmap_config = {
 	.volatile_reg = tps65185_volatile_reg,
 };
 
+static int tps65185_v3p3_enable(struct regulator_dev *rdev)
+{
+	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	int ret;
+
+	mutex_lock(&data->wake_lock);
+	ret = tps65185_ensure_awake_locked(data);
+	if (!ret)
+		ret = regulator_enable_regmap(rdev);
+	mutex_unlock(&data->wake_lock);
+	return ret;
+}
+
+static int tps65185_v3p3_disable(struct regulator_dev *rdev)
+{
+	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	int ret;
+
+	mutex_lock(&data->wake_lock);
+	if (!data->awake) {
+		mutex_unlock(&data->wake_lock);
+		return 0;
+	}
+	ret = regulator_disable_regmap(rdev);
+	mutex_unlock(&data->wake_lock);
+	return ret;
+}
+
+static int tps65185_v3p3_is_enabled(struct regulator_dev *rdev)
+{
+	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	int ret;
+
+	mutex_lock(&data->wake_lock);
+	if (!data->awake) {
+		mutex_unlock(&data->wake_lock);
+		return 0;
+	}
+	ret = regulator_is_enabled_regmap(rdev);
+	mutex_unlock(&data->wake_lock);
+	return ret;
+}
+
 static const struct regulator_ops tps65185_v3p3ops = {
 	.list_voltage = regulator_list_voltage_linear,
-	.enable = regulator_enable_regmap,
-	.disable = regulator_disable_regmap,
-	.is_enabled = regulator_is_enabled_regmap,
+	.enable = tps65185_v3p3_enable,
+	.disable = tps65185_v3p3_disable,
+	.is_enabled = tps65185_v3p3_is_enabled,
 };
 
 static int tps65185_check_powergood(struct regulator_dev *rdev)
 {
 	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	int ret;
 
-	return gpiod_get_value_cansleep(data->pgood_gpio);
+	/* PWR_GOOD is open-drain and floats high via pull-up while WAKEUP is
+	 * low in SLEEP. Report disabled whenever the PMIC is asleep so the
+	 * regulator core always runs .enable() on the next wake.
+	 */
+	mutex_lock(&data->wake_lock);
+	if (!data->awake) {
+		mutex_unlock(&data->wake_lock);
+		return 0;
+	}
+	ret = gpiod_get_value_cansleep(data->pgood_gpio);
+	mutex_unlock(&data->wake_lock);
+	return ret;
 }
 
 static int tps65185_vposneg_get_voltage_sel(struct regulator_dev *rdev)
 {
+	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	bool was_awake;
 	int ret;
 
-	ret = regulator_get_voltage_sel_regmap(rdev);
+	mutex_lock(&data->wake_lock);
+	was_awake = data->awake;
+	ret = tps65185_ensure_awake_locked(data);
+	if (!ret)
+		ret = regulator_get_voltage_sel_regmap(rdev);
+	if (!was_awake && !data->rails_active)
+		tps65185_enter_sleep_locked(data);
+	mutex_unlock(&data->wake_lock);
 	if (ret < 0)
 		return ret;
 
@@ -182,7 +331,15 @@ static int tps65185_vposneg_get_voltage_sel(struct regulator_dev *rdev)
 
 static int tps65185_vposneg_set_voltage_sel(struct regulator_dev *rdev, unsigned int selector)
 {
-	return regulator_set_voltage_sel_regmap(rdev, 6 - selector);
+	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	int ret;
+
+	mutex_lock(&data->wake_lock);
+	ret = tps65185_ensure_awake_locked(data);
+	if (!ret)
+		ret = regulator_set_voltage_sel_regmap(rdev, 6 - selector);
+	mutex_unlock(&data->wake_lock);
+	return ret;
 }
 
 static irqreturn_t pgood_handler(int irq, void *dev_id)
@@ -202,6 +359,15 @@ static int tps65185_vposneg_enable(struct regulator_dev *rdev)
 	unsigned int pg;
 	int ret;
 
+	mutex_lock(&data->wake_lock);
+	ret = tps65185_ensure_awake_locked(data);
+	if (ret) {
+		mutex_unlock(&data->wake_lock);
+		return ret;
+	}
+	data->rails_active = true;
+	mutex_unlock(&data->wake_lock);
+
 	reinit_completion(&data->pgood_completion);
 	if (data->pwrup_gpio) {
 		ret = gpiod_set_value_cansleep(data->pwrup_gpio, 1);
@@ -216,8 +382,13 @@ static int tps65185_vposneg_enable(struct regulator_dev *rdev)
 				   TPS65185_ENABLE_RAILS);
 	}
 
-	if (ret)
+	if (ret) {
+		mutex_lock(&data->wake_lock);
+		data->rails_active = false;
+		tps65185_enter_sleep_locked(data);
+		mutex_unlock(&data->wake_lock);
 		return ret;
+	}
 
 	dev_dbg(data->dev, "turning on...");
 	wait_for_completion_timeout(&data->pgood_completion,
@@ -227,12 +398,15 @@ static int tps65185_vposneg_enable(struct regulator_dev *rdev)
 	if (ret > 0) {
 		ret = regmap_read(data->regmap, TPS65185_REG_PG, &pg);
 		if (!ret) {
-			dev_info(data->dev, "PWR_GOOD high, PG=%#x\n", pg);
+			dev_dbg(data->dev, "PWR_GOOD high, PG=%#x\n", pg);
 			if ((pg & TPS65185_PANEL_PG) == TPS65185_PANEL_PG)
 				return 0;
+			dev_err(data->dev, "PWR_GOOD high but PG=%#x (need %#x)\n",
+				pg, (unsigned int)TPS65185_PANEL_PG);
 			ret = -EIO;
 		}
 	} else if (!ret) {
+		dev_err(data->dev, "PWR_GOOD timed out (gpio=0)\n");
 		ret = -ETIMEDOUT;
 	}
 	if (tps65185_vposneg_disable(rdev))
@@ -245,6 +419,14 @@ static int tps65185_vposneg_disable(struct regulator_dev *rdev)
 	struct tps65185_data *data = rdev_get_drvdata(rdev);
 	unsigned int pg;
 	int ret;
+
+	mutex_lock(&data->wake_lock);
+	if (!data->awake) {
+		data->rails_active = false;
+		mutex_unlock(&data->wake_lock);
+		return 0;
+	}
+	mutex_unlock(&data->wake_lock);
 
 	if (data->pwrup_gpio)
 		ret = gpiod_set_value_cansleep(data->pwrup_gpio, 0);
@@ -267,10 +449,15 @@ static int tps65185_vposneg_disable(struct regulator_dev *rdev)
 		if (ret > 0)
 			ret = -EIO;
 	}
-	if (ret)
+	if (ret) {
 		dev_err(data->dev, "standby verification failed: %d\n", ret);
-	else
-		dev_info(data->dev, "PWR_GOOD low, PG=%#x\n", pg);
+	} else {
+		dev_dbg(data->dev, "PWR_GOOD low, PG=%#x\n", pg);
+		mutex_lock(&data->wake_lock);
+		data->rails_active = false;
+		tps65185_enter_sleep_locked(data);
+		mutex_unlock(&data->wake_lock);
+	}
 	return ret;
 }
 
@@ -279,31 +466,48 @@ static int tps65185_vcom_set_voltage_sel(struct regulator_dev *rdev, unsigned in
 	struct tps65185_data *data = rdev_get_drvdata(rdev);
 	int ret;
 
-	ret = regmap_update_bits(data->regmap, TPS65185_REG_VCOM2, BIT(0), selector >> 8);
-	if (ret < 0)
-		return ret;
+	mutex_lock(&data->wake_lock);
+	ret = tps65185_ensure_awake_locked(data);
+	if (ret)
+		goto out;
 
-	return regmap_write(data->regmap, TPS65185_REG_VCOM1, selector & 0xFF);
+	ret = tps65185_write_vcom_locked(data, selector);
+	if (!ret)
+		data->vcom_sel = selector;
+out:
+	mutex_unlock(&data->wake_lock);
+	return ret;
 }
 
 static int tps65185_vcom_get_voltage_sel(struct regulator_dev *rdev)
 {
 	struct tps65185_data *data = rdev_get_drvdata(rdev);
+	bool was_awake;
 	int ret;
 	unsigned int sel, sel2;
 
+	mutex_lock(&data->wake_lock);
+	was_awake = data->awake;
+	ret = tps65185_ensure_awake_locked(data);
+	if (ret)
+		goto out;
+
 	ret = regmap_read(data->regmap, TPS65185_REG_VCOM1, &sel);
 	if (ret < 0)
-		return ret;
+		goto out;
 
 	ret = regmap_read(data->regmap, TPS65185_REG_VCOM2, &sel2);
 	if (ret < 0)
-		return ret;
+		goto out;
 
 	if (sel2 & BIT(0))
 		sel |= 0x100;
-
-	return sel;
+	ret = sel;
+out:
+	if (!was_awake && !data->rails_active)
+		tps65185_enter_sleep_locked(data);
+	mutex_unlock(&data->wake_lock);
+	return ret;
 }
 
 static const struct regulator_ops tps65185_vcom_ops = {
@@ -422,6 +626,10 @@ static int tps65185_probe(struct i2c_client *client)
 	usleep_range(1800, 3000);
 
 	data->dev = &client->dev;
+	mutex_init(&data->wake_lock);
+	data->awake = true;
+	data->rails_active = false;
+	data->vcom_sel = -1;
 	i2c_set_clientdata(client, data);
 
 	init_completion(&data->pgood_completion);

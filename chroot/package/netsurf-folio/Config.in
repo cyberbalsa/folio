@@ -1,0 +1,13 @@
+config BR2_PACKAGE_NETSURF_FOLIO
+	bool "netsurf-folio"
+	select BR2_PACKAGE_EXPAT
+	select BR2_PACKAGE_JPEG
+	select BR2_PACKAGE_LIBPNG
+	select BR2_PACKAGE_FREETYPE
+	select BR2_PACKAGE_LIBCURL
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_WEBP
+	select BR2_PACKAGE_ZLIB
+	help
+	  Sandboxed NetSurf 3.11 framebuffer engine with Folio memfd +
+	  AF_UNIX IPC surface and in-process ARM Seccomp-BPF filter.

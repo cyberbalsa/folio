@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sketch
+Icon=/usr/share/pixmaps/folio-sketch.png
+Exec=folio-sketch
+TryExec=folio-sketch
+Terminal=false
+Categories=Graphics;Utility;
+X-Folio-Order=7

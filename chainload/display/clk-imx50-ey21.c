@@ -89,7 +89,7 @@ static int epdc_prepare(struct clk_hw *hw)
 	unsigned long flags;
 	u32 mask, value;
 	int ret;
-	pr_info("EY21 clock prepare %s begin\n", clk_hw_get_name(hw));
+	pr_debug("EY21 clock prepare %s begin\n", clk_hw_get_name(hw));
 
 	if (clk_hw_get_rate(clk_hw_get_parent(hw)) != PLL1_RATE ||
 	    (readl(c->base + CCSR) & PLL1_STEP))
@@ -108,7 +108,7 @@ static int epdc_prepare(struct clk_hw *hw)
 	ret = epdc_wait(c);
 	if (ret)
 		return ret;
-	pr_info("EY21 clock prepare %s gated\n", clk_hw_get_name(hw));
+	pr_debug("EY21 clock prepare %s gated\n", clk_hw_get_name(hw));
 
 	spin_lock_irqsave(&imx_ccm_lock, flags);
 	epdc_modify(c, CLKSEQ_BYPASS, 3U << c->mux_shift, 2U << c->mux_shift);
@@ -120,7 +120,7 @@ static int epdc_prepare(struct clk_hw *hw)
 	if (((readl(c->base + CLKSEQ_BYPASS) >> c->mux_shift) & 3) != 2 ||
 	    (readl(c->base + c->reg) & mask) != value)
 		return -EIO;
-	pr_info("EY21 clock prepare %s complete\n", clk_hw_get_name(hw));
+	pr_debug("EY21 clock prepare %s complete\n", clk_hw_get_name(hw));
 	return 0;
 }
 
@@ -149,7 +149,7 @@ static int epdc_enable(struct clk_hw *hw)
 		ret = -EIO;
 	}
 	spin_unlock_irqrestore(&imx_ccm_lock, flags);
-	pr_info("EY21 clock enable %s result=%d\n", clk_hw_get_name(hw), ret);
+	pr_debug("EY21 clock enable %s result=%d\n", clk_hw_get_name(hw), ret);
 	return ret;
 }
 

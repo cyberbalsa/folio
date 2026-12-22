@@ -48,7 +48,11 @@ def main() -> None:
     image = args.image
     validate_kernel((image / "bringup.payload").read_bytes())
     menu = json.loads((HERE / "menu.json").read_text())["items"][0]["items"]
-    require([entry["params"] for entry in menu] == ["check", "trial", "start"], "menu")
+    require(
+        [entry["params"] for entry in menu]
+        == ["start", "check", "autoboot-on", "autoboot-off"],
+        "menu",
+    )
     require(all(e["action"] == "./folio-loader" for e in menu), "action")
     require(
         ElementTree.parse(HERE / "config.xml").findtext("menus/menu") == "menu.json",

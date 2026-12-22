@@ -6,4 +6,4 @@ Exec=folio-reader %f
 Terminal=false
 Categories=Office;Viewer;X-Folio;
 X-Folio-Order=1
-MimeType=application/epub+zip;text/plain;
+MimeType=application/epub+zip;text/plain;application/vnd.comicbook+zip;application/x-cbz;

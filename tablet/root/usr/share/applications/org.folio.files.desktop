@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Icon=/usr/share/pixmaps/folio-files.png
+Exec=folio-files
+TryExec=folio-files
+Terminal=false
+Categories=System;Utility;
+X-Folio-Order=6

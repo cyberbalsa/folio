@@ -16,12 +16,15 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/io.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/regulator/consumer.h>
 #include <linux/firmware.h>
 #include <linux/dma-mapping.h>
@@ -55,6 +58,8 @@ void __iomem *epdc_base;
 #define EPDC_MAX_PIX_SIZE	PAGE_ALIGN(FB_VIRT_W * ALIGN(FB_H, 128))
 #define EPDC_MAP_SIZE		(EPDC_MAX_PIX_SIZE * FB_NUM_SCREENS)
 #define EPDC_WB_SIZE		(PANEL_W * PANEL_H * 2)
+#define EPDC_TEMP_CACHE_MS	15000
+#define EPDC_PWRDOWN_MAX_MS	10000
 /* VCOM must come from the device-specific calibration property. */
 
 #define EPDC_IRQ_WB		EPDC_IRQ_WB_CMPLT_IRQ
@@ -112,6 +117,9 @@ struct epdc_fb {
 
 	bool powered;
 	bool hw_ready;
+	struct delayed_work powerdown_work;
+	unsigned long powerdown_deadline;
+	bool powerdown_armed;
 	unsigned int updates_since_init;
 	/* Independent cleaning cadence for frequently edited 32x32 cells. */
 	u16 hits[DIV_ROUND_UP(PANEL_H, 32)][DIV_ROUND_UP(PANEL_W, 32)];
@@ -121,13 +129,16 @@ struct epdc_fb {
 	s8 temp_bounds[256];
 	unsigned int temp_entries;
 	unsigned int temp_index;
+	int temp_cached;
+	unsigned long temp_jiffies;
+	bool temp_valid;
+	unsigned int mode_count;
 
 	struct mxcfb_waveform_modes wv_modes;
 	u32 pseudo_palette[16];
 
 	unsigned int fb_offset;
 	int blank;
-	int pwrdown_delay;
 	int pause;
 };
 
@@ -135,10 +146,13 @@ struct epdc_fb {
  * bounded stage with clocks/rails released; zero permits a real refresh. */
 static unsigned int bringup_step;
 static unsigned int clean_every;
+static unsigned int pwrdown_delay = 1000;
 module_param(clean_every, uint, 0600);
 MODULE_PARM_DESC(clean_every, "Full images between panel initializations (0 disables periodic cleaning)");
 module_param(bringup_step, uint, 0600);
 MODULE_PARM_DESC(bringup_step, "0=refresh, 1=lock, 2=clocks, 3=reset, 4=rails, 5=log, 6=APBH, 7=AXI");
+module_param(pwrdown_delay, uint, 0644);
+MODULE_PARM_DESC(pwrdown_delay, "Delay in ms before powering down EPDC rails (0=immediate, max 10000)");
 
 static const struct mxcfb_waveform_modes default_wv_modes = {
 	.mode_init	= 0,
@@ -157,10 +171,21 @@ static const struct mxcfb_waveform_modes default_wv_modes = {
 static unsigned int epdc_temp_index_for(struct epdc_fb *fb, int temp_c);
 static int epdc_read_temperature(struct epdc_fb *fb, int *temp)
 {
- int ret = ey21_read_temperature(fb->temperature, temp);
- if (ret) return ret;
- fb->temp_index = epdc_temp_index_for(fb, *temp);
- return 0;
+	int ret;
+
+	if (fb->temp_valid &&
+	    time_before(jiffies, fb->temp_jiffies + msecs_to_jiffies(EPDC_TEMP_CACHE_MS))) {
+		*temp = fb->temp_cached;
+		return 0;
+	}
+	ret = ey21_read_temperature(fb->temperature, temp);
+	if (ret)
+		return ret;
+	fb->temp_cached = *temp;
+	fb->temp_jiffies = jiffies;
+	fb->temp_valid = true;
+	fb->temp_index = epdc_temp_index_for(fb, *temp);
+	return 0;
 }
 
 static inline void epdc_set_temp(u32 temp)
@@ -389,9 +414,12 @@ static int epdc_wait_lut(struct epdc_fb *fb, unsigned int lut,
 
 	writel(EY21_IRQS, EPDC_IRQ_MASK_CLEAR);
 	writel(EY21_IRQS, EPDC_IRQ_CLEAR);
-	if (irq & (EPDC_IRQ_BUS_ERROR_IRQ | EPDC_IRQ_LUT_COL_IRQ))
+	if (irq & (EPDC_IRQ_BUS_ERROR_IRQ | EPDC_IRQ_LUT_COL_IRQ)) {
+		dev_err(fb->dev, "%s bus/col error: irq=%#x status=%#x\n",
+			tag, irq, readl(EPDC_STATUS));
 		return -EIO;
-	dev_info(fb->dev, "%s: wb=%d active=%d lut_done=%d frames=%u underruns=%u status=%#x gpio=%#x\n",
+	}
+	dev_dbg(fb->dev, "%s: wb=%d active=%d lut_done=%d frames=%u underruns=%u status=%#x gpio=%#x\n",
 		 tag, wb_seen, active_seen, lut_seen, frames, underruns,
 		 readl(EPDC_STATUS), readl(EPDC_GPIO));
 
@@ -403,7 +431,13 @@ static int epdc_wait_lut(struct epdc_fb *fb, unsigned int lut,
 			wb_seen);
 		return -ETIMEDOUT;
 	}
-	return active_seen && frames && !underruns ? 0 : -EIO;
+	if (!active_seen || !frames || underruns) {
+		dev_err(fb->dev,
+			"%s failed: active=%d frames=%u underruns=%u status=%#x\n",
+			tag, active_seen, frames, underruns, readl(EPDC_STATUS));
+		return -EIO;
+	}
+	return 0;
 }
 
 static int epdc_submit_update(struct epdc_fb *fb, dma_addr_t addr,
@@ -435,7 +469,7 @@ static int epdc_submit_update(struct epdc_fb *fb, dma_addr_t addr,
 		ret = -EIO;
 	}
 	if (!ret)
-		dev_info(fb->dev,
+		dev_dbg(fb->dev,
 			"%s done in %u ms (wf=%u upd=%u %ux%u@%u,%u temp_idx=%u)\n",
 			tag, jiffies_to_msecs(jiffies - start), waveform_mode,
 			update_mode, width, height, left, top, fb->temp_index);
@@ -477,6 +511,7 @@ static int epdc_powerdown(struct epdc_fb *fb)
 {
 	int ret, err;
 
+	fb->powerdown_armed = false;
 	if (!fb->powered)
 		return 0;
 	ret = epdc_pwrcom(false);
@@ -495,12 +530,30 @@ static int epdc_powerdown(struct epdc_fb *fb)
 	return ret;
 }
 
+static void epdc_powerdown_work(struct work_struct *work)
+{
+	struct epdc_fb *fb = container_of(to_delayed_work(work),
+					  struct epdc_fb, powerdown_work);
+
+	mutex_lock(&fb->lock);
+	if (fb->powerdown_armed && fb->powered &&
+	    time_after_eq(jiffies, fb->powerdown_deadline)) {
+		fb->powerdown_armed = false;
+		epdc_powerdown(fb);
+	}
+	mutex_unlock(&fb->lock);
+}
+
 static int epdc_powerup(struct epdc_fb *fb)
 {
 	int ret;
 
-	if (fb->powered)
-		return 0;
+	if (fb->powered) {
+		if (regulator_is_enabled(fb->vposneg) == 1)
+			return 0;
+		dev_warn(fb->dev, "PWR_GOOD dropped while rails held; re-enabling\n");
+		epdc_powerdown(fb);
+	}
 	ret = pinctrl_select_state(fb->pins, fb->active);
 	if (ret)
 		return ret;
@@ -517,23 +570,32 @@ static int epdc_powerup(struct epdc_fb *fb)
 	if (ret)
 		goto clocks;
 	ret = regulator_enable(fb->vposneg);
-	if (ret)
+	if (ret) {
+		dev_err(fb->dev, "vposneg enable failed: %d\n", ret);
 		goto clocks;
+	}
 	ret = regulator_set_voltage(fb->vcom, fb->vcom_uv, fb->vcom_uv);
-	if (ret)
+	if (ret) {
+		dev_err(fb->dev, "vcom set_voltage(%d) failed: %d\n", fb->vcom_uv, ret);
 		goto rails;
+	}
 	ret = regulator_get_voltage(fb->vcom);
 	if (ret < 0 || ret != fb->vcom_uv) {
+		dev_err(fb->dev, "vcom mismatch: got %d expected %d\n", ret, fb->vcom_uv);
 		ret = ret < 0 ? ret : -EIO;
 		goto rails;
 	}
 	ret = regulator_enable(fb->vcom);
-	if (ret)
+	if (ret) {
+		dev_err(fb->dev, "vcom enable failed: %d\n", ret);
 		goto rails;
+	}
 	fb->powered = true;
 	ret = epdc_pwrcom(true);
-	if (ret)
+	if (ret) {
+		dev_err(fb->dev, "epdc_pwrcom(true) failed: %d\n", ret);
 		epdc_powerdown(fb);
+	}
 	return ret;
 rails:
 	if (regulator_disable(fb->vposneg))
@@ -581,11 +643,11 @@ static int epdc_hw_init(struct epdc_fb *fb, unsigned int step)
   clk_disable_unprepare(fb->clocks[0].clk);
   return ret ? ret : -EAGAIN;
  }
- dev_info(fb->dev, "hardware init: preparing clocks\n");
+ dev_dbg(fb->dev, "hardware init: preparing clocks\n");
  ret = epdc_clocks_on(fb);
  if (ret) return ret;
  if (step == 2) { epdc_clocks_off(fb); return -EAGAIN; }
- dev_info(fb->dev, "hardware init: clocks enabled; resetting EPDC\n");
+ dev_dbg(fb->dev, "hardware init: clocks enabled; resetting EPDC\n");
  ret = epdc_init_settings(fb);
  if (!ret) {
   dev_info(fb->dev, "EPDC_VERSION=0x%08x CTRL=0x%08x\n", readl(EPDC_VERSION), readl(EPDC_CTRL));
@@ -621,19 +683,51 @@ static void epdc_pack_region(struct epdc_fb *fb, const struct mxcfb_rect *r)
 	const u8 *src = (u8 *)info->screen_buffer + fb->fb_offset;
 	u8 *dst = fb->upd_virt;
 	bool invert = info->var.grayscale == GRAYSCALE_8BIT_INVERTED;
-	u32 x, y;
+	bool use_cmap = fb->use_cmap;
+	u32 base_col = PANEL_H - 1 - r->top;
+	u32 x0, y0;
 
-	for (x = 0; x < r->width; x++) {
-		const u8 *row = src + (r->left + x) * FB_VIRT_W;
+	/* 8x8 tiling keeps 8 portrait rows hot in L1 and writes contiguous
+	 * 8-byte runs to write-combining DMA memory.
+	 */
+	for (x0 = 0; x0 < r->width; x0 += 8) {
+		u32 bw = min_t(u32, 8, r->width - x0);
 
-		for (y = 0; y < r->height; y++) {
-			u8 val = row[PANEL_H - 1 - r->top - y];
+		for (y0 = 0; y0 < r->height; y0 += 8) {
+			u32 bh = min_t(u32, 8, r->height - y0);
+			u32 col = base_col - y0;
+			u8 tile[8][8];
+			u32 dx, dy;
 
-			if (invert)
-				val = 255 - val;
-			if (fb->use_cmap)
-				val = fb->lut_map[val];
-			dst[y * r->width + x] = val;
+			if (!use_cmap && invert) {
+				for (dx = 0; dx < bw; dx++) {
+					const u8 *row = src + (r->left + x0 + dx) * FB_VIRT_W;
+
+					for (dy = 0; dy < bh; dy++)
+						tile[dy][dx] = 255 - row[col - dy];
+				}
+			} else if (!use_cmap) {
+				for (dx = 0; dx < bw; dx++) {
+					const u8 *row = src + (r->left + x0 + dx) * FB_VIRT_W;
+
+					for (dy = 0; dy < bh; dy++)
+						tile[dy][dx] = row[col - dy];
+				}
+			} else {
+				for (dx = 0; dx < bw; dx++) {
+					const u8 *row = src + (r->left + x0 + dx) * FB_VIRT_W;
+
+					for (dy = 0; dy < bh; dy++) {
+						u8 val = row[col - dy];
+
+						if (invert)
+							val = 255 - val;
+						tile[dy][dx] = fb->lut_map[val];
+					}
+				}
+			}
+			for (dy = 0; dy < bh; dy++)
+				memcpy(dst + (y0 + dy) * r->width + x0, tile[dy], bw);
 		}
 	}
 }
@@ -663,29 +757,43 @@ static u32 local_mode(struct epdc_fb *fb, const struct mxcfb_rect *r,
 
 static u32 epdc_map_waveform_mode(struct epdc_fb *fb, u32 mode)
 {
+	u32 mapped;
+
 	switch (mode) {
 	case WAVEFORM_MODE_INIT:
-		return fb->wv_modes.mode_init;
+		mapped = fb->wv_modes.mode_init;
+		break;
 	case WAVEFORM_MODE_AUTO:
-		/* Always use GC16 for automatic updates in this bring-up driver */
-		return fb->wv_modes.mode_gc16;
+		mapped = fb->wv_modes.mode_gc16;
+		break;
 	case WAVEFORM_MODE_DU:
-		return fb->wv_modes.mode_du;
+		mapped = fb->wv_modes.mode_du;
+		break;
 	case WAVEFORM_MODE_GC16:
-		return fb->wv_modes.mode_gc16;
+		mapped = fb->wv_modes.mode_gc16;
+		break;
 	case WAVEFORM_MODE_GC16_FAST:
-		return fb->wv_modes.mode_gc16_fast;
+		mapped = fb->wv_modes.mode_gc16_fast;
+		break;
 	case WAVEFORM_MODE_A2:
-		return fb->wv_modes.mode_a2;
+		mapped = fb->wv_modes.mode_a2;
+		break;
 	case WAVEFORM_MODE_GL16:
-		return fb->wv_modes.mode_gl16;
+		mapped = fb->wv_modes.mode_gl16;
+		break;
 	case WAVEFORM_MODE_GL16_FAST:
-		return fb->wv_modes.mode_gl16_fast;
+		mapped = fb->wv_modes.mode_gl16_fast;
+		break;
 	case WAVEFORM_MODE_DU4:
-		return fb->wv_modes.mode_du4;
+		mapped = fb->wv_modes.mode_du4;
+		break;
 	default:
-		return fb->wv_modes.mode_gc16;
+		mapped = fb->wv_modes.mode_gc16;
+		break;
 	}
+	if (fb->mode_count && mapped >= fb->mode_count)
+		mapped = fb->wv_modes.mode_gc16;
+	return mapped;
 }
 
 static int epdc_update_frame(struct epdc_fb *fb, u32 waveform_mode, u32 flags,
@@ -693,14 +801,24 @@ static int epdc_update_frame(struct epdc_fb *fb, u32 waveform_mode, u32 flags,
 {
 	struct mxcfb_rect r = native_region(region);
 	bool whole = r.width == PANEL_W && r.height == PANEL_H;
-	u32 mode, step, interval;
+	u32 mode, step, interval, delay_ms, orig_update_mode;
 	int ret, temperature;
 
+	cancel_delayed_work_sync(&fb->powerdown_work);
 	mutex_lock(&fb->lock);
+	fb->powerdown_armed = false;
+	cancel_delayed_work(&fb->powerdown_work);
+
 	step = READ_ONCE(bringup_step);
+	if ((!fb->hw_ready || step) && fb->powered) {
+		ret = epdc_powerdown(fb);
+		if (ret)
+			goto out;
+	}
 	if (!fb->hw_ready || step) {
 		ret = epdc_hw_init(fb, step);
-		if (ret) goto out;
+		if (ret)
+			goto out;
 	}
 
 	ret = epdc_powerup(fb);
@@ -728,11 +846,17 @@ static int epdc_update_frame(struct epdc_fb *fb, u32 waveform_mode, u32 flags,
 		r = (struct mxcfb_rect) { .width = PANEL_W, .height = PANEL_H };
 		whole = true;
 		update_mode = UPDATE_MODE_FULL;
+		waveform_mode = WAVEFORM_MODE_GC16;
 	}
-	if (whole)
+	if (whole) {
 		memset(fb->hits, 0, sizeof(fb->hits));
-	else
+	} else {
+		orig_update_mode = update_mode;
 		update_mode = local_mode(fb, &r, update_mode, interval);
+		if (orig_update_mode != UPDATE_MODE_FULL &&
+		    update_mode == UPDATE_MODE_FULL)
+			waveform_mode = WAVEFORM_MODE_GC16;
+	}
 	epdc_pack_region(fb, &r);
 	mode = epdc_map_waveform_mode(fb, waveform_mode);
 	ret = epdc_submit_update(fb, fb->upd_phys, r.left, r.top, r.width,
@@ -742,12 +866,24 @@ static int epdc_update_frame(struct epdc_fb *fb, u32 waveform_mode, u32 flags,
 				  "local clean" : "delta refresh"));
 	if (!ret && whole)
 		fb->updates_since_init++;
+
+	delay_ms = min_t(u32, READ_ONCE(pwrdown_delay), EPDC_PWRDOWN_MAX_MS);
+	if (!ret && delay_ms > 0) {
+		unsigned long delay_jiffies = msecs_to_jiffies(delay_ms);
+
+		fb->powerdown_deadline = jiffies + delay_jiffies;
+		fb->powerdown_armed = true;
+		mod_delayed_work(system_wq, &fb->powerdown_work, delay_jiffies);
+		goto out;
+	}
 poweroff:
 	if (epdc_powerdown(fb))
 		ret = -EIO;
 out:
-	if (ret)
+	if (ret) {
 		fb->hw_ready = false;
+		fb->temp_valid = false;
+	}
 	mutex_unlock(&fb->lock);
 	return ret;
 }
@@ -821,6 +957,7 @@ static int epdc_fb_pan_display(struct fb_var_screeninfo *var, struct fb_info *in
 static int epdc_fb_blank(int blank, struct fb_info *info)
 {
  struct epdc_fb *fb = info->par;
+ cancel_delayed_work_sync(&fb->powerdown_work);
  mutex_lock(&fb->lock);
  epdc_powerdown(fb);
  fb->blank = blank;
@@ -852,7 +989,7 @@ static int epdc_fb_ioctl(struct fb_info *info, unsigned int cmd, unsigned long a
      upd.update_region.height > FB_H - upd.update_region.top ||
      (upd.update_mode != UPDATE_MODE_FULL && upd.update_mode != UPDATE_MODE_PARTIAL) ||
      (upd.flags & ~EPDC_FLAG_EY21_CLEAN) ||
-     (upd.waveform_mode != WAVEFORM_MODE_GC16 && upd.waveform_mode != WAVEFORM_MODE_AUTO))
+     (upd.waveform_mode != WAVEFORM_MODE_AUTO && upd.waveform_mode >= fb->mode_count))
   return -EINVAL;
  ret = epdc_update_frame(fb, upd.waveform_mode, upd.flags, upd.update_mode,
                          &upd.update_region);
@@ -884,8 +1021,11 @@ static void epdc_fb_destroy(struct fb_info *info)
 {
 	struct epdc_fb *fb = info->par;
 
+	cancel_delayed_work_sync(&fb->powerdown_work);
+	mutex_lock(&fb->lock);
 	if (fb->powered)
 		epdc_powerdown(fb);
+	mutex_unlock(&fb->lock);
 	if (fb->upd_virt)
 		dma_free_coherent(fb->dev, EPDC_MAX_PIX_SIZE, fb->upd_virt,
 				  fb->upd_phys);
@@ -953,6 +1093,7 @@ static int epdc_load_waveform(struct epdc_fb *fb)
 
 	wdh = (const struct waveform_data_header *)fw->data;
 	if (sizeof(*wdh) != 48 || fw->data[0x10] != 18 || wdh->mc != 7) { ret = -EINVAL; goto out; }
+	fb->mode_count = wdh->mc + 1;
 	trt_entries = wdh->trc + 1;
 	data_offs = sizeof(*wdh) + trt_entries + 1;
 	if (data_offs >= fw->size || trt_entries > sizeof(fb->temp_bounds)) {
@@ -1002,9 +1143,9 @@ static int epdc_probe(struct platform_device *pdev)
 	fb->dev = dev;
 	fb->info = info;
 	mutex_init(&fb->lock);
+	INIT_DELAYED_WORK(&fb->powerdown_work, epdc_powerdown_work);
 	fb->wv_modes = default_wv_modes;
 	fb->blank = FB_BLANK_UNBLANK;
-	fb->pwrdown_delay = -1;
 
 	epdc_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(epdc_base)) {
@@ -1178,16 +1319,48 @@ static void epdc_remove(struct platform_device *pdev)
 	if (!fb)
 		return;
 	unregister_framebuffer(fb->info);
+	cancel_delayed_work_sync(&fb->powerdown_work);
+	mutex_lock(&fb->lock);
+	epdc_powerdown(fb);
+	mutex_unlock(&fb->lock);
 }
 
 static void epdc_shutdown(struct platform_device *pdev)
 {
  struct epdc_fb *fb = platform_get_drvdata(pdev);
  if (!fb) return;
+ cancel_delayed_work_sync(&fb->powerdown_work);
  mutex_lock(&fb->lock);
  epdc_powerdown(fb);
  mutex_unlock(&fb->lock);
 }
+
+static int epdc_suspend(struct device *dev)
+{
+	struct epdc_fb *fb = dev_get_drvdata(dev);
+
+	if (!fb)
+		return 0;
+	cancel_delayed_work_sync(&fb->powerdown_work);
+	mutex_lock(&fb->lock);
+	epdc_powerdown(fb);
+	mutex_unlock(&fb->lock);
+	return 0;
+}
+
+static int epdc_resume(struct device *dev)
+{
+	struct epdc_fb *fb = dev_get_drvdata(dev);
+
+	if (!fb)
+		return 0;
+	mutex_lock(&fb->lock);
+	fb->temp_valid = false;
+	mutex_unlock(&fb->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(epdc_pm_ops, epdc_suspend, epdc_resume);
 
 static const struct of_device_id epdc_of_match[] = {
 	{ .compatible = "amazon,ey21-epdc" },
@@ -1202,6 +1375,7 @@ static struct platform_driver epdc_driver = {
 	.driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = epdc_of_match,
+		.pm = pm_sleep_ptr(&epdc_pm_ops),
 	},
 };
 module_platform_driver(epdc_driver);

@@ -67,6 +67,7 @@ impl Window {
                     "Folio Home" => Some("org.folio.home"),
                     "Settings" => Some("org.folio.settings"),
                     "Packages" => Some("org.folio.packages"),
+                    "Notes" => Some("org.folio.notes"),
                     _ => None,
                 })?;
             folio_refresh::Name::parse(id).ok()
@@ -82,7 +83,7 @@ impl Window {
             Role::Keyboard => (596, 340),
             Role::Saver => (0, 1024),
             _ if self.full => (0, 1024),
-            Role::Terminal if keys => (48, 548),
+            _ if keys => (48, 548),
             _ => (48, 888),
         }
     }

@@ -1,7 +1,7 @@
 //! KUAL entry point for the EY21. All volatile handoff files live in tmpfs.
-mod panel;
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
+use folio_loader::{autoboot, panel, radio};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -25,12 +25,52 @@ enum Action {
     Stage,
     Trial,
     Start,
+    AutobootOn,
+    AutobootOff,
+}
+
+fn wrap_lines(msg: &str, width: usize) -> [String; 2] {
+    if msg.chars().count() <= width {
+        return [msg.to_string(), String::new()];
+    }
+    let mut first = String::new();
+    let mut second = String::new();
+    let mut on_second = false;
+    for word in msg.split_whitespace() {
+        let target = if on_second {
+            &mut second
+        } else {
+            let needed = if first.is_empty() {
+                word.chars().count()
+            } else {
+                first.chars().count() + 1 + word.chars().count()
+            };
+            if needed <= width || first.is_empty() {
+                &mut first
+            } else {
+                on_second = true;
+                &mut second
+            }
+        };
+        if !target.is_empty() {
+            target.push(' ');
+        }
+        target.push_str(word);
+    }
+    [
+        first.chars().take(width).collect(),
+        second.chars().take(width).collect(),
+    ]
 }
 
 fn show(msg: &str) {
     println!("{msg}");
+    let [line1, line2] = wrap_lines(msg, 46);
     let _ = Command::new("/usr/sbin/eips")
-        .args(["1", "2", &format!("{msg:<46}")])
+        .args(["1", "2", &format!("{line1:<46}")])
+        .status();
+    let _ = Command::new("/usr/sbin/eips")
+        .args(["1", "3", &format!("{line2:<46}")])
         .status();
 }
 fn command(program: &str, args: &[&str]) -> Result<()> {
@@ -53,9 +93,14 @@ fn verified(name: &str, expected: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn stock() -> Result<()> {
+fn require_root() -> Result<()> {
     // SAFETY: geteuid takes no arguments and cannot fail.
     ensure!(unsafe { libc::geteuid() } == 0, "KUAL must run as root");
+    Ok(())
+}
+
+fn stock() -> Result<()> {
+    require_root()?;
     let board = fs::read("/proc/board_id")?;
     ensure!(
         matches!(board.get(..3), Some(b"00A" | b"015" | b"009" | b"016"))
@@ -97,14 +142,15 @@ fn stock() -> Result<()> {
     let battery =
         fs::read_to_string("/sys/devices/system/yoshi_battery/yoshi_battery0/battery_capacity")?;
     ensure!(
-        (50..=100).contains(&battery.trim().trim_end_matches('%').parse::<u8>()?),
-        "charge to at least 50%"
+        (20..=100).contains(&battery.trim().trim_end_matches('%').parse::<u8>()?),
+        "charge to at least 20%"
     );
     let modules = fs::read_to_string("/proc/modules")?;
-    ensure!(!modules.contains("pw1_chain "), "handoff already loaded");
     ensure!(
-        modules.contains("g_file_storage ") && modules.contains("arcotg_udc_yoshime "),
-        "switch to stock USB mode"
+        !modules
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("pw1_chain")),
+        "handoff already loaded"
     );
     Ok(())
 }
@@ -199,10 +245,22 @@ fn prepare(action: Action) -> Result<()> {
     let sfs = File::open(format!("/mnt/us/folio/{BASE}.sfs")).context("missing system image")?;
     ensure!(digest(sfs)? == BASE, "system checksum");
     let mut kernel = verified("kernel", env!("FOLIO_KERNEL"))?;
-    panel::personalize(&mut kernel, action != Action::Start).context("check panel calibration")?;
+    let duration = match action {
+        Action::Trial => panel::SessionDuration::Trial,
+        Action::Check
+        | Action::Stage
+        | Action::Start
+        | Action::AutobootOn
+        | Action::AutobootOff => panel::SessionDuration::Untimed,
+    };
+    panel::personalize(&mut kernel, duration).context("check panel calibration")?;
     let module = verified("pw1-chain.ko", env!("FOLIO_MODULE"))?;
     let client = verified("chain-client", env!("FOLIO_CLIENT"))?;
-    state(matches!(action, Action::Start | Action::Trial))?;
+    let booting = matches!(action, Action::Start | Action::Trial);
+    state(booting)?;
+    if booting && let Err(err) = radio::stage_optional() {
+        eprintln!("Folio radio calibration skipped: {err:#}");
+    }
     if action == Action::Check {
         return Ok(());
     }
@@ -238,7 +296,7 @@ fn handoff() -> Result<()> {
     for service in ["wifid", "wifis"] {
         let _ = command("/sbin/stop", &[service]);
     }
-    for name in ["g_file_storage", "arcotg_udc_yoshime", "ar6003"] {
+    for name in ["g_file_storage", "g_ether", "arcotg_udc_yoshime", "ar6003"] {
         if fs::read_to_string("/proc/modules")?
             .lines()
             .any(|s| s.split_whitespace().next() == Some(name))
@@ -256,11 +314,15 @@ fn handoff() -> Result<()> {
 
 fn main() -> Result<()> {
     let arg = std::env::args().nth(1).context("expected check or start")?;
-    if matches!(arg.as_str(), "start" | "trial") {
+    if let Some(detached) = match arg.as_str() {
+        "trial" => Some("test-boot"),
+        "start" | "extended" => Some("boot"),
+        _ => None,
+    } {
         use std::os::unix::process::CommandExt;
         let mut child = Command::new(format!("{EXT}/folio-loader"));
         child
-            .arg(if arg == "trial" { "test-boot" } else { "boot" })
+            .arg(detached)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -282,14 +344,30 @@ fn main() -> Result<()> {
         "check" => Action::Check,
         "stage" => Action::Stage,
         "test-boot" => Action::Trial,
-        "boot" => Action::Start,
+        "boot" | "extended-boot" => Action::Start,
+        "autoboot-on" => Action::AutobootOn,
+        "autoboot-off" => Action::AutobootOff,
         _ => bail!("unknown action"),
     };
-    show("Folio - checking EY21...");
-    let result = prepare(action);
-    let message = match &result {
-        Ok(()) => "Folio ready - open KUAL to start".to_string(),
-        Err(e) => format!("Folio stopped - {e}"),
+    let result = match action {
+        Action::AutobootOn => {
+            show("Folio - checking EY21...");
+            prepare(Action::Check).and_then(|()| autoboot::enable())
+        }
+        Action::AutobootOff => {
+            show("Folio - disabling boot...");
+            require_root().and_then(|()| autoboot::disable())
+        }
+        _ => {
+            show("Folio - checking EY21...");
+            prepare(action)
+        }
+    };
+    let message = match (&result, action) {
+        (Ok(()), Action::AutobootOn) => autoboot::ENABLED_MSG.to_string(),
+        (Ok(()), Action::AutobootOff) => autoboot::DISABLED_MSG.to_string(),
+        (Ok(()), _) => "Folio ready - open KUAL to start".to_string(),
+        (Err(e), _) => format!("Folio stopped - {e}"),
     };
     if let Ok(mut log) = OpenOptions::new()
         .write(true)
@@ -302,6 +380,6 @@ fn main() -> Result<()> {
             let _ = writeln!(log, "{error:#}");
         }
     }
-    show(&message.chars().take(46).collect::<String>());
+    show(&message);
     result
 }

@@ -8,7 +8,23 @@ const CAPACITY: usize = 1536 << 10;
 const HEADER: usize = 48;
 const MODES: usize = 8;
 const VCOM: [u8; 4] = 0xf013_ca1bu32.to_be_bytes();
+const TIMEOUT: [u8; 4] = 0xf013_ad1eu32.to_be_bytes();
 const SLOT: [u8; 4] = 0xf013_ab1eu32.to_be_bytes();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionDuration {
+    Trial,
+    Untimed,
+}
+
+impl SessionDuration {
+    pub const fn seconds(self) -> u32 {
+        match self {
+            Self::Trial => 360,
+            Self::Untimed => 0,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct Microvolts(u32);
@@ -102,7 +118,13 @@ fn populate(dtb: &mut [u8], voltage: Microvolts, wrf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn personalize(image: &mut [u8], trial: bool) -> Result<()> {
+fn set_timeout(dtb: &mut [u8], duration: SessionDuration) -> Result<()> {
+    let timeout = slot(dtb, TIMEOUT)?;
+    dtb[timeout..timeout + 4].copy_from_slice(&duration.seconds().to_be_bytes());
+    Ok(())
+}
+
+pub fn personalize(image: &mut [u8], duration: SessionDuration) -> Result<()> {
     ensure!(image.len() >= 88 && image[36..40] == 0x016f2818u32.to_le_bytes());
     let start = u32::from_le_bytes(image[40..44].try_into()?);
     let end = u32::from_le_bytes(image[44..48].try_into()?);
@@ -111,17 +133,13 @@ pub fn personalize(image: &mut [u8], trial: bool) -> Result<()> {
         image.len() <= (zsize & !0xf_ffff) + (2 << 20),
         "DTB exceeds ARM early mapping"
     );
-    let dtb = image
-        .get_mut(end.checked_sub(start).context("zImage length")? as usize..)
-        .context("DTB missing")?;
+    let dtb = image.get_mut(zsize..).context("DTB missing")?;
     ensure!(
         dtb.len() >= 40
             && dtb[..4] == 0xd00d_feedu32.to_be_bytes()
             && dtb[4..8] == (dtb.len() as u32).to_be_bytes()
     );
-    let timeout = slot(dtb, 0xf013_ad1eu32.to_be_bytes())?;
-    let seconds = if trial { 360u32 } else { 7260 };
-    dtb[timeout..timeout + 4].copy_from_slice(&seconds.to_be_bytes());
+    set_timeout(dtb, duration)?;
     let mv = fs::read_to_string("/sys/bus/i2c/devices/1-0068/papyrus_vcom_voltage")?;
     let voltage = Microvolts::from_millivolts(&mv)?;
     let id = fs::read_to_string("/var/local/eink/panel/panel_id")?;
@@ -190,5 +208,17 @@ mod tests {
         assert_eq!(&dtb[8..12], b"test");
         assert_eq!(&dtb[..4], &1_500_000u32.to_be_bytes());
         assert!(populate(&mut dtb, Microvolts(1_700_000), b"new").is_err());
+    }
+
+    #[test]
+    fn session_durations_patch_timeout_slot() {
+        for (duration, expected) in [
+            (SessionDuration::Trial, 360u32),
+            (SessionDuration::Untimed, 0),
+        ] {
+            let mut dtb = [VCOM, TIMEOUT, SLOT].concat();
+            set_timeout(&mut dtb, duration).unwrap();
+            assert_eq!(&dtb[4..8], &expected.to_be_bytes());
+        }
     }
 }

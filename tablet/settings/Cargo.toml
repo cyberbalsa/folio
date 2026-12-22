@@ -11,3 +11,4 @@ anyhow.workspace = true
 fltk.workspace = true
 folio-protocol.workspace = true
 folio-refresh.workspace = true
+libc.workspace = true

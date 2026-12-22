@@ -22,14 +22,42 @@
     frontlight {
         compatible = "pwm-backlight";
         pwms = <&pwm1 0 40000 0>;
-        brightness-levels = <0 255>;
-        num-interpolated-steps = <255>;
-        default-brightness-level = <0>;
+        /* 101-level CIE 1931 perceptual curve (0..100, ultra-dim night floor). */
+        brightness-levels = <
+            0 1 1 1 1 1 2 2 2 3
+            3 3 4 4 4 5 5 6 6 7
+            8 8 9 10 10 11 12 13 14 15
+            16 17 18 19 20 22 23 24 26 27
+            29 30 32 34 35 37 39 41 43 45
+            47 49 51 54 56 58 61 64 66 69
+            72 75 78 81 84 87 90 93 97 100
+            104 108 111 115 119 123 127 131 136 140
+            145 149 154 159 163 168 173 179 184 189
+            195 200 206 212 217 223 230 236 242 248
+            255
+        >;
+        default-brightness-level = <45>;
+    };
+};
+
+&{/soc} {
+    ocram: sram@f8000000 {
+        compatible = "mmio-sram";
+        reg = <0xf8000000 0x20000>;
+    };
+};
+
+&aips1 {
+    usbmisc: usbmisc@53f80800 {
+        #index-cells = <1>;
+        compatible = "fsl,imx50-usbmisc", "fsl,imx53-usbmisc";
+        reg = <0x53f80800 0x200>;
+        clocks = <&clks IMX5_CLK_USBOH3_GATE>;
     };
 };
 
 &usbphy0 { status = "okay"; };
-&usbotg { dr_mode = "peripheral"; phy_type = "utmi_wide"; status = "okay"; };
+&usbotg { dr_mode = "peripheral"; phy_type = "utmi_wide"; fsl,usbmisc = <&usbmisc 0>; status = "okay"; };
 &usbh1 { status = "disabled"; };
 &wdog1 { timeout-sec = <30>; };
 
@@ -76,6 +104,7 @@
         interrupt-parent = <&gpio4>;
         interrupts = <2 IRQ_TYPE_EDGE_FALLING>;
         reset-gpios = <&gpio4 0 GPIO_ACTIVE_LOW>;
+        wake-gpios = <&gpio4 2 GPIO_ACTIVE_HIGH>;
         touchscreen-size-x = <758>;
         touchscreen-size-y = <1024>;
         use-handshake;

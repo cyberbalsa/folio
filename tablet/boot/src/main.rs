@@ -1,11 +1,15 @@
 //! Early userspace for the device. KUAL boots have no USB maintenance shell.
+mod console;
 mod report;
 mod supervisor;
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
     io::Write,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::Path,
     process::{Command, Stdio},
     thread::sleep,
@@ -18,6 +22,40 @@ const STORE: &str = "/mnt/store";
 const KUAL: &str = "/etc/folio-kual";
 const RETURN: &str = "/mnt/folio/run/user/0/folio/return-to-kindle";
 const SEARCH_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn open_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
+    // SAFETY: SYS_pidfd_open with flags=0 returns a new CLOEXEC fd for pid or -1 on error.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+    if fd >= 0 {
+        // SAFETY: fd was just returned by pidfd_open and is exclusively owned here.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn wait_pidfd(pidfd: &mut Option<OwnedFd>, timeout: Duration) {
+    let Some(fd) = pidfd.as_ref() else {
+        sleep(timeout);
+        return;
+    };
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: pfd references a live pidfd owned by the caller.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    let failed = (rc < 0
+        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted)
+        || (rc > 0 && pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0);
+    if failed {
+        *pidfd = None;
+        sleep(timeout);
+    }
+}
 fn inherit_clock() -> Result<()> {
     let file = Path::new(FAT).join("folio/.handoff-time");
     if !file.exists() {
@@ -101,9 +139,10 @@ impl Mounts {
             .push(vec!["losetup".into(), "-d".into(), device.into()]);
         Ok(())
     }
-    fn start(&mut self) -> Result<()> {
-        let user = disk()?;
-        self.attach("/dev/loop0", &user, &["-o", "8192"])?;
+    fn start(&mut self, user: &str, console: &mut console::BootConsole) -> Result<()> {
+        console.log("Mounting Kindle vfat partition...");
+        console.pump();
+        self.attach("/dev/loop0", user, &["-o", "8192"])?;
         self.mount(&[
             "-t",
             "vfat",
@@ -121,6 +160,8 @@ impl Mounts {
         let base = format!("{FAT}/folio/{digest}.sfs");
         let store = format!("{FAT}/folio/data.ext4");
         ensure!(fs::metadata(&store)?.len() == 128 * 1024 * 1024);
+        console.log("Verifying system.sfs...");
+        console.pump();
         let check = Command::new("/bin/busybox")
             .args(["sha256sum", &base])
             .output()?;
@@ -128,8 +169,12 @@ impl Mounts {
             check.status.success() && check.stdout.starts_with(digest.as_bytes()),
             "base checksum mismatch"
         );
+        console.log("Mounting squashfs base image...");
+        console.pump();
         self.attach("/dev/loop1", &base, &["-r"])?;
         self.mount(&["-t", "squashfs", "-o", "ro,noatime", "/dev/loop1", LOWER])?;
+        console.log("Mounting ext4 data store...");
+        console.pump();
         self.attach("/dev/loop2", &store, &[])?;
         self.mount(&[
             "-t",
@@ -142,6 +187,8 @@ impl Mounts {
         for dir in ["upper", "work"] {
             fs::create_dir_all(Path::new(STORE).join(dir))?;
         }
+        console.log("Mounting OverlayFS root...");
+        console.pump();
         self.mount(&[
             "-t",
             "overlay",
@@ -169,9 +216,45 @@ impl Mounts {
         ] {
             self.mount(&["-t", "tmpfs", "-o", opt, "tmpfs", target])?;
         }
+        // Bridge Kindle user storage into the Folio chroot. LIFO undo guarantees
+        // these bind mounts are cleanly unmounted before /mnt/folio and /mnt/user.
+        console.log("Mounting Kindle storage...");
+        console.pump();
+        let kindle_books = format!("{FAT}/folio/books");
+        let kindle_notes = format!("{FAT}/folio/notes");
+        let kindle_downloads = format!("{FAT}/folio/downloads");
+        let kindle_docs = format!("{FAT}/documents");
+        let _ = fs::create_dir_all(&kindle_books);
+        let _ = fs::create_dir_all(&kindle_notes);
+        let _ = fs::create_dir_all(&kindle_downloads);
+        if Path::new(&kindle_books).is_dir() {
+            self.mount(&["--bind", &kindle_books, "/mnt/folio/mnt/kindle-books"])?;
+        }
+        if Path::new(&kindle_notes).is_dir() {
+            self.mount(&["--bind", &kindle_notes, "/mnt/folio/mnt/kindle-notes"])?;
+        }
+        if Path::new(&kindle_downloads).is_dir() {
+            self.mount(&[
+                "--bind",
+                &kindle_downloads,
+                "/mnt/folio/mnt/kindle-downloads",
+            ])?;
+        }
+        if Path::new(&kindle_docs).is_dir() {
+            self.mount(&["--bind", &kindle_docs, "/mnt/folio/mnt/kindle-docs"])?;
+            bb(&[
+                "mount",
+                "-o",
+                "remount,bind,ro",
+                &kindle_docs,
+                "/mnt/folio/mnt/kindle-docs",
+            ])?;
+        }
         fs::create_dir_all("/mnt/folio/run/user/0")?;
         fs::set_permissions("/mnt/folio/run/user/0", fs::Permissions::from_mode(0o700))?;
         fs::create_dir_all("/mnt/folio/root")?;
+        console.log("Enabling zram swap...");
+        console.pump();
         bb(&["chroot", ROOT, "/usr/bin/folio-session", "--zram"])?;
         // The swap file holds a reference to the chroot's devtmpfs bind mount.
         self.undo.push(vec!["swapoff".into(), "/dev/zram0".into()]);
@@ -185,9 +268,34 @@ impl Mounts {
         Ok(())
     }
 }
+fn wait_for_disk(console: &mut console::BootConsole, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        console.pump();
+        if let Ok(path) = disk() {
+            return Ok(path);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("eMMC not found within {}s", timeout.as_secs());
+        }
+        sleep(Duration::from_millis(300));
+    }
+}
+
 fn run(start: Instant, seconds: u64, mounts: &mut Mounts) -> Result<()> {
-    mounts.start()?;
+    let mut console = console::BootConsole::open();
+    console.pump();
+    console.log("Waiting for eMMC...");
+    console.pump();
+    let user = wait_for_disk(&mut console, Duration::from_secs(25))?;
+    console.log(&format!("eMMC ready: {user}"));
+    console.pump();
+    mounts.start(&user, &mut console)?;
     println!("FOLIO writable root mounted");
+    console.log("Starting Folio Wayland desktop...");
+    console.pump();
+    // Release /dev/fb0 cleanly before spawning folio-session / folio-compositor.
+    drop(console);
     let log = fs::File::create("/tmp/folio-session.log")?;
     let mut cmd = Command::new("/bin/busybox");
     cmd.args(["chroot", ROOT, "/usr/bin/folio-session"])
@@ -206,18 +314,24 @@ fn run(start: Instant, seconds: u64, mounts: &mut Mounts) -> Result<()> {
         .process_group(0);
     let release = Path::new(KUAL).exists();
     if release {
-        cmd.env(
-            "FOLIO_SESSION_LIMIT",
-            seconds.saturating_sub(60).to_string(),
-        );
+        let session_limit = if seconds == 0 {
+            0
+        } else {
+            seconds.saturating_sub(60)
+        };
+        cmd.env("FOLIO_SESSION_LIMIT", session_limit.to_string());
     }
     let mut session = cmd.spawn()?;
+    let mut session_pidfd = open_pidfd(session.id() as libc::pid_t);
     let mut next_check = 0;
     let mut snapshots = String::new();
-    while start.elapsed().as_secs() + 60 < seconds && !Path::new("/tmp/folio-stop").exists() {
+    while (seconds == 0 || start.elapsed().as_secs() + 60 < seconds)
+        && !Path::new("/tmp/folio-stop").exists()
+    {
         if release {
             if Path::new(RETURN).exists() {
                 println!("FOLIO return requested");
+                let _ = fs::write(format!("{FAT}/folio/autoboot.skip"), b"skip\n");
                 break;
             }
             let elapsed = start.elapsed().as_secs();
@@ -236,8 +350,9 @@ fn run(start: Instant, seconds: u64, mounts: &mut Mounts) -> Result<()> {
             println!("FOLIO session exited {exit}");
             break;
         }
-        sleep(Duration::from_secs(1));
+        wait_pidfd(&mut session_pidfd, Duration::from_secs(3));
     }
+    drop(session_pidfd);
     if seconds == 360 {
         report::snapshot(&mut snapshots, start.elapsed().as_secs());
         let _ = fs::write(format!("{FAT}/folio/last-test.txt"), snapshots);
@@ -279,9 +394,7 @@ fn main() -> Result<()> {
     )
 }
 fn desktop(start: Instant, seconds: u64) -> Result<()> {
-    sleep(Duration::from_secs(15));
     let log = fs::File::create("/tmp/folio-boot.log")?;
-    use std::os::fd::AsRawFd;
     // SAFETY: duplicate a live file onto the child's diagnostic streams.
     unsafe {
         libc::dup2(log.as_raw_fd(), 1);
@@ -296,6 +409,13 @@ fn desktop(start: Instant, seconds: u64) -> Result<()> {
                 format!("Boot error: {e:#}\n"),
             );
         }
+        let mut err_console = console::BootConsole::open();
+        err_console.pump();
+        err_console.log(&format!("BOOT ERROR: {e:#}"));
+        err_console.log("Rebooting to stock Kindle...");
+        err_console.flush();
+        sleep(Duration::from_secs(3));
+        drop(err_console);
     }
     for _ in 0..5 {
         match mounts.stop() {

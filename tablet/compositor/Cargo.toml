@@ -9,6 +9,7 @@ anyhow.workspace = true
 folio-core.workspace = true
 smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend", "renderer_pixman"] }
 folio-panel = {path = "../panel"}
+folio-wake = { path = "../wake" }
 libc.workspace = true
 folio-protocol.workspace = true
 wayland-server = "0.31"

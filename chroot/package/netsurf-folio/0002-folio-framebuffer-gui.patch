@@ -1,0 +1,1049 @@
+--- a/netsurf/frontends/framebuffer/Makefile
++++ b/netsurf/frontends/framebuffer/Makefile
+@@ -173,7 +173,7 @@
+ 
+ # S_FRONTEND are sources purely for the framebuffer build
+ S_FRONTEND := gui.c framebuffer.c schedule.c bitmap.c fetch.c	\
+-	findfile.c corewindow.c local_history.c clipboard.c
++	findfile.c corewindow.c local_history.c clipboard.c folio_sandbox.c
+ 
+ # toolkit sources
+ S_FRAMEBUFFER_FBTK := fbtk.c event.c fill.c bitmap.c user.c window.c 	\
+--- a/netsurf/frontends/framebuffer/gui.c
++++ b/netsurf/frontends/framebuffer/gui.c
+@@ -21,6 +21,10 @@
+ #include <getopt.h>
+ #include <assert.h>
+ #include <string.h>
++#include <strings.h>
++#include <ctype.h>
++#include <signal.h>
++#include <unistd.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <nsutils/time.h>
+@@ -28,6 +32,7 @@
+ #include <libnsfb.h>
+ #include <libnsfb_plot.h>
+ #include <libnsfb_event.h>
++#include <libnsfb_folio.h>
+ 
+ #include "utils/utils.h"
+ #include "utils/nsoption.h"
+@@ -37,11 +42,13 @@
+ #include "netsurf/browser_window.h"
+ #include "netsurf/keypress.h"
+ #include "desktop/browser_history.h"
++#include "desktop/download.h"
+ #include "netsurf/plotters.h"
+ #include "netsurf/window.h"
+ #include "netsurf/misc.h"
+ #include "netsurf/netsurf.h"
+ #include "netsurf/cookie_db.h"
++#include "netsurf/download.h"
+ #include "content/fetch.h"
+ 
+ #include "framebuffer/gui.h"
+@@ -55,6 +62,7 @@
+ #include "framebuffer/fetch.h"
+ #include "framebuffer/bitmap.h"
+ #include "framebuffer/local_history.h"
++#include "framebuffer/folio_sandbox.h"
+ 
+ 
+ #define NSFB_TOOLBAR_DEFAULT_LAYOUT "blfsrutc"
+@@ -67,6 +75,28 @@
+ struct gui_window *search_current_window;
+ struct gui_window *window_list = NULL;
+ 
++static bool folio_caret_active = false;
++static bool folio_tap_recent = false;
++static int32_t folio_next_dl_id = 0;
++
++static void folio_send_status(const char *msg);
++static void folio_emit_can_nav(struct browser_window *bw);
++
++static const char *
++folio_first_existing(const char *primary, const char *fallback)
++{
++	static const char *const ultimate =
++		"/usr/share/fonts/atkinsonhyperlegiblenext/AtkinsonHyperlegibleNext[wght].ttf";
++
++	if (primary != NULL && access(primary, R_OK) == 0) {
++		return primary;
++	}
++	if (fallback != NULL && access(fallback, R_OK) == 0) {
++		return fallback;
++	}
++	return ultimate;
++}
++
+ /* private data for browser user widget */
+ struct browser_widget_s {
+ 	struct browser_window *bw; /**< The browser window connected to this gui window */
+@@ -121,6 +151,11 @@
+ static nserror fb_warn_user(const char *warning, const char *detail)
+ {
+ 	NSLOG(netsurf, INFO, "%s %s", warning, detail);
++	if (detail != NULL && detail[0] != '\0') {
++		folio_send_status(detail);
++	} else if (warning != NULL && warning[0] != '\0') {
++		folio_send_status(warning);
++	}
+ 	return NSERROR_OK;
+ }
+ 
+@@ -346,7 +381,8 @@
+ static void
+ fb_redraw(fbtk_widget_t *widget,
+ 	  struct browser_widget_s *bwidget,
+-	  struct browser_window *bw)
++	  struct browser_window *bw,
++	  bool full_update)
+ {
+ 	int x;
+ 	int y;
+@@ -398,7 +434,16 @@
+ 		nsfb_plot_line(nsfb, &line, &pen);
+ 	}
+ 
+-	nsfb_update(fbtk_get_nsfb(widget), &bwidget->redraw_box);
++	if (full_update) {
++		nsfb_bbox_t fullbox;
++		fullbox.x0 = x;
++		fullbox.y0 = y;
++		fullbox.x1 = x + fbtk_get_width(widget);
++		fullbox.y1 = y + fbtk_get_height(widget);
++		nsfb_update(fbtk_get_nsfb(widget), &fullbox);
++	} else {
++		nsfb_update(fbtk_get_nsfb(widget), &bwidget->redraw_box);
++	}
+ 
+ 	bwidget->redraw_box.y0 = bwidget->redraw_box.x0 = INT_MAX;
+ 	bwidget->redraw_box.y1 = bwidget->redraw_box.x1 = INT_MIN;
+@@ -410,6 +455,7 @@
+ {
+ 	struct gui_window *gw = cbi->context;
+ 	struct browser_widget_s *bwidget;
++	bool panned = false;
+ 
+ 	bwidget = fbtk_get_userpw(widget);
+ 	if (bwidget == NULL) {
+@@ -419,17 +465,18 @@
+ 	}
+ 
+ 	if (bwidget->pan_required) {
++		panned = true;
+ 		fb_pan(widget, bwidget, gw->bw);
+ 	}
+ 
+ 	if (bwidget->redraw_required) {
+-		fb_redraw(widget, bwidget, gw->bw);
++		fb_redraw(widget, bwidget, gw->bw, panned);
+ 	} else {
+ 		bwidget->redraw_box.x0 = 0;
+ 		bwidget->redraw_box.y0 = 0;
+ 		bwidget->redraw_box.x1 = fbtk_get_width(widget);
+ 		bwidget->redraw_box.y1 = fbtk_get_height(widget);
+-		fb_redraw(widget, bwidget, gw->bw);
++		fb_redraw(widget, bwidget, gw->bw, true);
+ 	}
+ 	return 0;
+ }
+@@ -485,23 +532,41 @@
+ 	NSLOG(netsurf, INFO, "argc %d, argv %p", argc, argv);
+ 
+ 	nsfb_enumerate_surface_types(framebuffer_pick_default_fename, NULL);
++	if (nsfb_type_from_name("folio") != NSFB_SURFACE_NONE) {
++		fename = "folio";
++	}
+ 
+ 	febpp = 32;
+ 
+-	fewidth = nsoption_int(window_width);
+-	if (fewidth <= 0) {
+-		fewidth = 800;
+-	}
+-	feheight = nsoption_int(window_height);
+-	if (feheight <= 0) {
+-		feheight = 600;
+-	}
++	{
++		const char *env_w = getenv("FOLIO_WIDTH");
++		const char *env_h = getenv("FOLIO_HEIGHT");
++		const char *env_url = getenv("FOLIO_URL");
++
++		fewidth = (env_w != NULL && env_w[0] != '\0') ? atoi(env_w) : nsoption_int(window_width);
++		if (fewidth <= 0) {
++			fewidth = FOLIO_FB_DEFAULT_WIDTH;
++		}
++		if (fewidth > FOLIO_FB_MAX_WIDTH) {
++			fewidth = FOLIO_FB_MAX_WIDTH;
++		}
+ 
+-	if ((nsoption_charp(homepage_url) != NULL) && 
+-	    (nsoption_charp(homepage_url)[0] != '\0')) {
+-		feurl = nsoption_charp(homepage_url);
+-	} else {
+-		feurl = NETSURF_HOMEPAGE;
++		feheight = (env_h != NULL && env_h[0] != '\0') ? atoi(env_h) : nsoption_int(window_height);
++		if (feheight <= 0) {
++			feheight = FOLIO_FB_DEFAULT_HEIGHT;
++		}
++		if (feheight > FOLIO_FB_MAX_HEIGHT) {
++			feheight = FOLIO_FB_MAX_HEIGHT;
++		}
++
++		if (env_url != NULL && env_url[0] != '\0') {
++			feurl = env_url;
++		} else if ((nsoption_charp(homepage_url) != NULL) &&
++			   (nsoption_charp(homepage_url)[0] != '\0')) {
++			feurl = nsoption_charp(homepage_url);
++		} else {
++			feurl = "about:blank";
++		}
+ 	}
+ 
+ 	while((opt = getopt_long(argc, argv, "f:b:w:h:",
+@@ -557,14 +622,147 @@
+ static nserror set_defaults(struct nsoption_s *defaults)
+ {
+ 	/* Set defaults for absent option strings */
+-	nsoption_setnull_charp(cookie_file, strdup("~/.netsurf/Cookies"));
+-	nsoption_setnull_charp(cookie_jar, strdup("~/.netsurf/Cookies"));
+-
+-	if (nsoption_charp(cookie_file) == NULL ||
+-	    nsoption_charp(cookie_jar) == NULL) {
+-		NSLOG(netsurf, INFO, "Failed initialising cookie options");
+-		return NSERROR_BAD_PARAMETER;
+-	}
++	nsoption_set_charp(ca_bundle, strdup("/etc/ssl/certs/ca-certificates.crt"));
++	nsoption_set_charp(fb_toolbar_layout, strdup(""));
++	nsoption_set_int(fb_toolbar_size, 0);
++	nsoption_set_int(fb_furniture_size, 0);
++	nsoption_set_bool(fb_osk, false);
++	nsoption_set_bool(enable_javascript, false);
++
++	{
++		static const char *const atk_sans_reg =
++			"/usr/share/fonts/atkinsonhyperlegiblenext/AtkinsonHyperlegibleNext[wght].ttf";
++		static const char *const atk_sans_bold =
++			"/usr/share/fonts/atkinsonhyperlegible/AtkinsonHyperlegible-Bold.ttf";
++		static const char *const atk_sans_ital =
++			"/usr/share/fonts/atkinsonhyperlegiblenext/AtkinsonHyperlegibleNext-Italic[wght].ttf";
++		static const char *const atk_sans_bi =
++			"/usr/share/fonts/atkinsonhyperlegible/AtkinsonHyperlegible-BoldItalic.ttf";
++		static const char *const atk_mono =
++			"/usr/share/fonts/atkinsonhyperlegiblemono/AtkinsonHyperlegibleMono[wght].ttf";
++		static const char *const lib_sans_reg =
++			"/usr/share/fonts/liberation/LiberationSans-Regular.ttf";
++		static const char *const lib_sans_bold =
++			"/usr/share/fonts/liberation/LiberationSans-Bold.ttf";
++		static const char *const lib_sans_ital =
++			"/usr/share/fonts/liberation/LiberationSans-Italic.ttf";
++		static const char *const lib_sans_bi =
++			"/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf";
++		static const char *const lib_serif_reg =
++			"/usr/share/fonts/liberation/LiberationSerif-Regular.ttf";
++		static const char *const lib_serif_bold =
++			"/usr/share/fonts/liberation/LiberationSerif-Bold.ttf";
++		static const char *const lib_serif_ital =
++			"/usr/share/fonts/liberation/LiberationSerif-Italic.ttf";
++		static const char *const lib_serif_bi =
++			"/usr/share/fonts/liberation/LiberationSerif-BoldItalic.ttf";
++		static const char *const lib_mono_reg =
++			"/usr/share/fonts/liberation/LiberationMono-Regular.ttf";
++		static const char *const lib_mono_bold =
++			"/usr/share/fonts/liberation/LiberationMono-Bold.ttf";
++		static const char *const lib_mono_ital =
++			"/usr/share/fonts/liberation/LiberationMono-Italic.ttf";
++		static const char *const lib_mono_bi =
++			"/usr/share/fonts/liberation/LiberationMono-BoldItalic.ttf";
++		static const char *const dys_reg =
++			"/usr/share/fonts/opendyslexic/OpenDyslexic-Regular.otf";
++		static const char *const dys_bold =
++			"/usr/share/fonts/opendyslexic/OpenDyslexic-Bold.otf";
++		static const char *const dys_ital =
++			"/usr/share/fonts/opendyslexic/OpenDyslexic-Italic.otf";
++		static const char *const dys_bi =
++			"/usr/share/fonts/opendyslexic/OpenDyslexic-BoldItalic.otf";
++		const char *font_mode = getenv("FOLIO_FONT_MODE");
++		const char *f_sans;
++		const char *f_sans_b;
++		const char *f_sans_i;
++		const char *f_sans_bi;
++		const char *f_serif;
++		const char *f_serif_b;
++		const char *f_mono;
++		const char *f_mono_b;
++		const char *f_cursive;
++		const char *f_fantasy;
++
++		if (font_mode != NULL && strcmp(font_mode, "hyper") == 0) {
++			const char *sans_base = folio_first_existing(atk_sans_reg, atk_sans_reg);
++			const char *serif_base = folio_first_existing(lib_serif_reg, sans_base);
++			const char *mono_base = folio_first_existing(atk_mono, lib_mono_reg);
++			f_sans = sans_base;
++			f_sans_b = folio_first_existing(atk_sans_bold, sans_base);
++			f_sans_i = folio_first_existing(atk_sans_ital, sans_base);
++			f_sans_bi = folio_first_existing(atk_sans_bi, f_sans_b);
++			f_serif = serif_base;
++			f_serif_b = folio_first_existing(lib_serif_bold, serif_base);
++			f_mono = mono_base;
++			f_mono_b = folio_first_existing(atk_mono, mono_base);
++			f_cursive = f_sans_i;
++			f_fantasy = f_sans_b;
++		} else if (font_mode != NULL && strcmp(font_mode, "dyslexic") == 0) {
++			const char *base = folio_first_existing(dys_reg, atk_sans_reg);
++			f_sans = base;
++			f_sans_b = folio_first_existing(dys_bold, base);
++			f_sans_i = folio_first_existing(dys_ital, base);
++			f_sans_bi = folio_first_existing(dys_bi, f_sans_b);
++			f_serif = base;
++			f_serif_b = f_sans_b;
++			f_mono = base;
++			f_mono_b = f_sans_b;
++			f_cursive = f_sans_i;
++			f_fantasy = f_sans_b;
++		} else if (font_mode != NULL && strcmp(font_mode, "serif") == 0) {
++			const char *base = folio_first_existing(lib_serif_reg, atk_sans_reg);
++			const char *mono_base = folio_first_existing(lib_mono_reg, atk_mono);
++			f_sans = base;
++			f_sans_b = folio_first_existing(lib_serif_bold, base);
++			f_sans_i = folio_first_existing(lib_serif_ital, base);
++			f_sans_bi = folio_first_existing(lib_serif_bi, f_sans_b);
++			f_serif = base;
++			f_serif_b = f_sans_b;
++			f_mono = mono_base;
++			f_mono_b = folio_first_existing(lib_mono_bold, mono_base);
++			f_cursive = f_sans_i;
++			f_fantasy = f_sans_b;
++		} else if (font_mode != NULL && strcmp(font_mode, "mono") == 0) {
++			const char *base = folio_first_existing(lib_mono_reg, atk_mono);
++			f_sans = base;
++			f_sans_b = folio_first_existing(lib_mono_bold, base);
++			f_sans_i = folio_first_existing(lib_mono_ital, base);
++			f_sans_bi = folio_first_existing(lib_mono_bi, f_sans_b);
++			f_serif = base;
++			f_serif_b = f_sans_b;
++			f_mono = base;
++			f_mono_b = f_sans_b;
++			f_cursive = f_sans_i;
++			f_fantasy = f_sans_b;
++		} else {
++			/* "web" (default): standard Liberation Sans / Serif / Mono */
++			const char *sans_base = folio_first_existing(lib_sans_reg, atk_sans_reg);
++			const char *serif_base = folio_first_existing(lib_serif_reg, sans_base);
++			const char *mono_base = folio_first_existing(lib_mono_reg, atk_mono);
++			f_sans = sans_base;
++			f_sans_b = folio_first_existing(lib_sans_bold, sans_base);
++			f_sans_i = folio_first_existing(lib_sans_ital, sans_base);
++			f_sans_bi = folio_first_existing(lib_sans_bi, f_sans_b);
++			f_serif = serif_base;
++			f_serif_b = folio_first_existing(lib_serif_bold, serif_base);
++			f_mono = mono_base;
++			f_mono_b = folio_first_existing(lib_mono_bold, mono_base);
++			f_cursive = folio_first_existing(lib_serif_ital, serif_base);
++			f_fantasy = f_sans_b;
++		}
++
++		nsoption_set_charp(fb_face_sans_serif, strdup(f_sans));
++		nsoption_set_charp(fb_face_sans_serif_bold, strdup(f_sans_b));
++		nsoption_set_charp(fb_face_sans_serif_italic, strdup(f_sans_i));
++		nsoption_set_charp(fb_face_sans_serif_italic_bold, strdup(f_sans_bi));
++		nsoption_set_charp(fb_face_serif, strdup(f_serif));
++		nsoption_set_charp(fb_face_serif_bold, strdup(f_serif_b));
++		nsoption_set_charp(fb_face_monospace, strdup(f_mono));
++		nsoption_set_charp(fb_face_monospace_bold, strdup(f_mono_b));
++		nsoption_set_charp(fb_face_cursive, strdup(f_cursive));
++		nsoption_set_charp(fb_face_fantasy, strdup(f_fantasy));
++	}
+ 
+ 	/* set system colours for framebuffer ui */
+ 	nsoption_set_colour(sys_colour_ActiveBorder, 0x00000000);
+@@ -625,7 +823,7 @@
+ 		/* if redraws are pending do not wait for event,
+ 		 * return immediately
+ 		 */
+-		if (fbtk_get_redraw_pending(fbtk))
++		if (fbtk_get_redraw_pending(fbtk) || folio_ipc_has_pending_events())
+ 			timeout = 0;
+ 
+ 		if (fbtk_event(fbtk, &event, timeout)) {
+@@ -642,8 +840,6 @@
+ {
+ 	NSLOG(netsurf, INFO, "gui_quit");
+ 
+-	urldb_save_cookies(nsoption_charp(cookie_jar));
+-
+ 	framebuffer_finalise();
+ }
+ 
+@@ -1052,6 +1248,8 @@
+ 	fbtk_set_bitmap(gw->forward,
+ 			(browser_window_forward_available(bw)) ?
+ 			&right_arrow : &right_arrow_g);
++
++	folio_emit_can_nav(bw);
+ }
+ 
+ /* left icon click routine */
+@@ -1606,6 +1804,10 @@
+ fb_browser_window_strip_focus(fbtk_widget_t *widget, fbtk_callback_info *cbi)
+ {
+ 	fbtk_set_caret(widget, false, 0, 0, 0, NULL);
++	if (folio_caret_active) {
++		folio_caret_active = false;
++		folio_ipc_send(FOLIO_EVT_TEXT_INPUT, 0, 0, 0, NULL, 0);
++	}
+ 
+ 	return 0;
+ }
+@@ -1651,6 +1853,18 @@
+ 
+ 	gw->window = fbtk_create_window(fbtk, 0, 0, 0, 0, 0);
+ 
++	if (furniture_width <= 0) {
++		/* Pure viewport mode: browser widget fills entire framebuffer */
++		gw->toolbar = NULL;
++		gw->status = NULL;
++		gw->hscroll = NULL;
++		gw->vscroll = NULL;
++		gw->bottom_right = NULL;
++		create_browser_widget(gw, 0, 0);
++		fbtk_set_focus(gw->browser);
++		return;
++	}
++
+ 	statusbar_width = nsoption_int(toolbar_status_size) *
+ 		fbtk_get_width(gw->window) / 10000;
+ 
+@@ -1749,7 +1963,7 @@
+ 	bool resized;
+ 	int width, height;
+ 	int statusbar_width;
+-	int toolbar_height = fbtk_get_height(gw->toolbar);
++	int toolbar_height = (gw->toolbar != NULL) ? fbtk_get_height(gw->toolbar) : 0;
+ 
+ 	/* Resize the main window widget */
+ 	resized = fbtk_set_pos_and_size(gw->window, 0, 0, 0, 0);
+@@ -1758,6 +1972,12 @@
+ 
+ 	width = fbtk_get_width(gw->window);
+ 	height = fbtk_get_height(gw->window);
++
++	if (furniture_width <= 0 && gw->toolbar == NULL) {
++		resize_browser_widget(gw, 0, 0, width, height);
++		return;
++	}
++
+ 	statusbar_width = nsoption_int(toolbar_status_size) * width / 10000;
+ 
+ 	resize_toolbar(gw, toolbar_height, 2,
+@@ -1955,11 +2175,27 @@
+ gui_window_set_status(struct gui_window *g, const char *text)
+ {
+ 	fbtk_set_text(g->status, text);
++	if (text != NULL) {
++		folio_send_status(text);
++	}
++}
++
++static void
++gui_window_set_title(struct gui_window *g, const char *title)
++{
++	(void)g;
++	if (title != NULL) {
++		folio_ipc_send(FOLIO_EVT_TITLE, 0, 0, 0, title, (uint32_t)strlen(title));
++	}
+ }
+ 
+ static void
+ gui_window_set_pointer(struct gui_window *g, gui_pointer_shape shape)
+ {
++	(void)g;
++	if (fename != NULL && strcmp(fename, "folio") == 0) {
++		return;
++	}
+ 	switch (shape) {
+ 	case GUI_POINTER_POINT:
+ 		framebuffer_set_cursor(&hand_image);
+@@ -1990,7 +2226,14 @@
+ static nserror
+ gui_window_set_url(struct gui_window *g, nsurl *url)
+ {
+-	fbtk_set_text(g->url, nsurl_access(url));
++	const char *s = nsurl_access(url);
++	fbtk_set_text(g->url, s);
++	if (s != NULL) {
++		folio_ipc_send(FOLIO_EVT_URL, 0, 0, 0, s, (uint32_t)strlen(s));
++	}
++	if (g->bw != NULL) {
++		folio_emit_can_nav(g->bw);
++	}
+ 	return NSERROR_OK;
+ }
+ 
+@@ -2055,7 +2298,10 @@
+ gui_window_start_throbber(struct gui_window *g)
+ {
+ 	g->throbber_index = 0;
+-	framebuffer_schedule(100, throbber_advance, g);
++	if (g->throbber != NULL) {
++		framebuffer_schedule(100, throbber_advance, g);
++	}
++	folio_ipc_send(FOLIO_EVT_LOADING, 0, 1, 0, NULL, 0);
+ }
+ 
+ static void
+@@ -2065,7 +2311,14 @@
+ 	fbtk_set_bitmap(gw->throbber, &throbber0);
+ 
+ 	fb_update_back_forward(gw);
+-
++	folio_ipc_send(FOLIO_EVT_LOADING, 0, 0, 0, NULL, 0);
++	if (gw->bw != NULL) {
++		const char *title = browser_window_get_title(gw->bw);
++		if (title != NULL && title[0] != '\0') {
++			folio_ipc_send(FOLIO_EVT_TITLE, 0, 0, 0,
++				       title, (uint32_t)strlen(title));
++		}
++	}
+ }
+ 
+ static void
+@@ -2101,6 +2354,12 @@
+ 			y - bwidget->scrolly,
+ 			x + 1 - bwidget->scrollx,
+ 			y + height - bwidget->scrolly);
++
++	if (!folio_caret_active || folio_tap_recent) {
++		folio_caret_active = true;
++		folio_tap_recent = false;
++		folio_ipc_send(FOLIO_EVT_TEXT_INPUT, 0, 1, 0, NULL, 0);
++	}
+ }
+ 
+ static void
+@@ -2112,6 +2371,10 @@
+ 		/* browser window owns the caret, so can remove it */
+ 		fbtk_set_caret(g->browser, false, 0, 0, 0, NULL);
+ 	}
++	if (folio_caret_active) {
++		folio_caret_active = false;
++		folio_ipc_send(FOLIO_EVT_TEXT_INPUT, 0, 0, 0, NULL, 0);
++	}
+ }
+ 
+ /**
+@@ -2147,6 +2410,421 @@
+ 	return NSERROR_OK;
+ }
+ 
++/* ---- Folio IPC helpers, URL filter, command dispatcher & downloads ---- */
++
++static void
++folio_send_status(const char *msg)
++{
++	if (msg != NULL) {
++		folio_ipc_send(FOLIO_EVT_STATUS, 0, 0, 0, msg, (uint32_t)strlen(msg));
++	}
++}
++
++static void
++folio_emit_can_nav(struct browser_window *bw)
++{
++	int32_t can_back = browser_window_back_available(bw) ? 1 : 0;
++	int32_t can_fwd = browser_window_forward_available(bw) ? 1 : 0;
++	folio_ipc_send(FOLIO_EVT_CAN_NAV, 0, can_back, can_fwd, NULL, 0);
++}
++
++static int
++folio_hex_val(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static bool
++folio_file_url_in_local_root(const char *url)
++{
++	const char *local_root = getenv("FOLIO_LOCAL_ROOT");
++	const char *raw_path;
++	char decoded[PATH_MAX];
++	char root_real[PATH_MAX];
++	char path_real[PATH_MAX];
++	size_t out_len = 0;
++	size_t root_len;
++	const char *s;
++
++	if (local_root == NULL || local_root[0] != '/') {
++		return false;
++	}
++	if (realpath(local_root, root_real) == NULL) {
++		return false;
++	}
++	root_len = strlen(root_real);
++	if (root_len == 0) {
++		return false;
++	}
++	while (root_len > 1 && root_real[root_len - 1] == '/') {
++		root_real[--root_len] = '\0';
++	}
++
++	/* Require file:///absolute/path (empty authority) */
++	if (strncasecmp(url, "file:///", 8) != 0) {
++		return false;
++	}
++	raw_path = url + 7; /* starts at '/' */
++
++	/* Strip query/fragment and percent-decode while rejecting NUL bytes */
++	for (s = raw_path; *s != '\0' && *s != '?' && *s != '#'; s++) {
++		char ch = *s;
++		if (ch == '%') {
++			int hi, lo;
++			if (s[1] == '\0' || s[2] == '\0') {
++				return false;
++			}
++			hi = folio_hex_val(s[1]);
++			lo = folio_hex_val(s[2]);
++			if (hi < 0 || lo < 0) {
++				return false;
++			}
++			ch = (char)((hi << 4) | lo);
++			if (ch == '\0') {
++				return false;
++			}
++			s += 2;
++		}
++		if (out_len + 1 >= sizeof(decoded)) {
++			return false;
++		}
++		decoded[out_len++] = ch;
++	}
++	decoded[out_len] = '\0';
++
++	/* Reject any '..' path segment before realpath */
++	s = decoded;
++	while (*s != '\0') {
++		while (*s == '/') s++;
++		if (*s == '\0') break;
++		if (s[0] == '.' && s[1] == '.' && (s[2] == '/' || s[2] == '\0')) {
++			return false;
++		}
++		while (*s != '\0' && *s != '/') s++;
++	}
++
++	if (realpath(decoded, path_real) == NULL) {
++		return false;
++	}
++
++	if (root_len == 1 && root_real[0] == '/') {
++		return path_real[0] == '/';
++	}
++	if (strncmp(path_real, root_real, root_len) != 0) {
++		return false;
++	}
++	return (path_real[root_len] == '\0' || path_real[root_len] == '/');
++}
++
++static bool
++folio_url_is_allowed(const char *url, bool *is_file_scheme)
++{
++	const char *p = url;
++
++	if (is_file_scheme != NULL) {
++		*is_file_scheme = false;
++	}
++	if (p == NULL) {
++		return false;
++	}
++	while (*p != '\0' && isspace((unsigned char)*p)) {
++		p++;
++	}
++	if (strncasecmp(p, "file:", 5) == 0) {
++		if (folio_file_url_in_local_root(p)) {
++			return true;
++		}
++		if (is_file_scheme != NULL) {
++			*is_file_scheme = true;
++		}
++		return false;
++	}
++	if (strncasecmp(p, "http://", 7) == 0 ||
++	    strncasecmp(p, "https://", 8) == 0 ||
++	    strncasecmp(p, "about:", 6) == 0 ||
++	    strncasecmp(p, "data:", 5) == 0) {
++		return true;
++	}
++	return false;
++}
++
++struct gui_download_window {
++	download_context *ctx;
++	int32_t id;
++	bool finished;
++};
++
++static struct gui_download_window *
++folio_download_create(struct download_context *ctx, struct gui_window *parent)
++{
++	struct gui_download_window *dw;
++	const char *fname;
++	unsigned long long int total;
++	int32_t total32;
++
++	(void)parent;
++
++	dw = calloc(1, sizeof(*dw));
++	if (dw == NULL) {
++		return NULL;
++	}
++
++	folio_next_dl_id++;
++	if (folio_next_dl_id <= 0) {
++		folio_next_dl_id = 1;
++	}
++	dw->ctx = ctx;
++	dw->id = folio_next_dl_id;
++	dw->finished = false;
++
++	fname = download_context_get_filename(ctx);
++	if (fname == NULL || fname[0] == '\0') {
++		fname = "download.bin";
++	}
++
++	total = download_context_get_total_length(ctx);
++	if (total > 0 && total <= (unsigned long long int)INT32_MAX) {
++		total32 = (int32_t)total;
++	} else {
++		total32 = 0;
++	}
++
++	if (folio_ipc_send(FOLIO_EVT_DL_START, 0, dw->id, total32,
++			   fname, (uint32_t)strlen(fname)) != 0) {
++		free(dw);
++		return NULL;
++	}
++
++	return dw;
++}
++
++static nserror
++folio_download_data(struct gui_download_window *dw,
++		    const char *data,
++		    unsigned int size)
++{
++	unsigned int offset = 0;
++
++	if (dw == NULL || dw->finished) {
++		return NSERROR_SAVE_FAILED;
++	}
++
++	while (offset < size) {
++		unsigned int chunk = size - offset;
++		if (chunk > FOLIO_DL_CHUNK_MAX) {
++			chunk = FOLIO_DL_CHUNK_MAX;
++		}
++		if (folio_ipc_send(FOLIO_EVT_DL_DATA, 0, dw->id, 0,
++				   data + offset, (uint32_t)chunk) != 0) {
++			return NSERROR_SAVE_FAILED;
++		}
++		offset += chunk;
++	}
++
++	return NSERROR_OK;
++}
++
++static void
++folio_download_error(struct gui_download_window *dw, const char *error_msg)
++{
++	const char *msg;
++
++	if (dw == NULL) {
++		return;
++	}
++	if (!dw->finished) {
++		dw->finished = true;
++		msg = (error_msg != NULL && error_msg[0] != '\0') ?
++		      error_msg : "Download failed";
++		folio_ipc_send(FOLIO_EVT_DL_DONE, 0, dw->id, 1,
++			       msg, (uint32_t)strlen(msg));
++	}
++	if (dw->ctx != NULL) {
++		download_context_destroy(dw->ctx);
++	}
++	free(dw);
++}
++
++static void
++folio_download_done(struct gui_download_window *dw)
++{
++	if (dw == NULL) {
++		return;
++	}
++	if (!dw->finished) {
++		dw->finished = true;
++		folio_ipc_send(FOLIO_EVT_DL_DONE, 0, dw->id, 0, NULL, 0);
++	}
++	if (dw->ctx != NULL) {
++		download_context_destroy(dw->ctx);
++	}
++	free(dw);
++}
++
++static struct gui_download_table folio_download_table = {
++	.create = folio_download_create,
++	.data = folio_download_data,
++	.error = folio_download_error,
++	.done = folio_download_done,
++};
++
++static void
++folio_handle_ipc_cmd(uint8_t type,
++		     uint8_t flags,
++		     int32_t a,
++		     int32_t b,
++		     const uint8_t *payload,
++		     uint32_t len,
++		     void *ctx)
++{
++	struct gui_window *gw = window_list;
++
++	(void)flags;
++	(void)len;
++	(void)ctx;
++
++	if (gw == NULL || gw->bw == NULL) {
++		return;
++	}
++
++	switch (type) {
++	case FOLIO_CMD_NAVIGATE: {
++		const char *url_str = (const char *)payload;
++		bool is_file = false;
++		nsurl *u = NULL;
++		nserror err;
++
++		if (!folio_url_is_allowed(url_str, &is_file)) {
++			if (is_file) {
++				folio_send_status("Blocked local file URL");
++			} else {
++				folio_send_status("Blocked unsupported URL scheme");
++			}
++			break;
++		}
++		err = nsurl_create(url_str, &u);
++		if (err != NSERROR_OK) {
++			folio_send_status(messages_get_errorcode(err));
++		} else {
++			browser_window_navigate(gw->bw, u, NULL,
++						BW_NAVIGATE_HISTORY,
++						NULL, NULL, NULL);
++			nsurl_unref(u);
++		}
++		break;
++	}
++
++	case FOLIO_CMD_BACK:
++		if (browser_window_back_available(gw->bw)) {
++			browser_window_history_back(gw->bw, false);
++		}
++		fb_update_back_forward(gw);
++		break;
++
++	case FOLIO_CMD_FORWARD:
++		if (browser_window_forward_available(gw->bw)) {
++			browser_window_history_forward(gw->bw, false);
++		}
++		fb_update_back_forward(gw);
++		break;
++
++	case FOLIO_CMD_RELOAD:
++		browser_window_reload(gw->bw, true);
++		break;
++
++	case FOLIO_CMD_STOP:
++		browser_window_stop(gw->bw);
++		break;
++
++	case FOLIO_CMD_TAP:
++		folio_tap_recent = true;
++		break;
++
++	case FOLIO_CMD_SCROLL:
++		if (a != 0) {
++			widget_scroll_x(gw, (int)a, false);
++		}
++		if (b != 0) {
++			widget_scroll_y(gw, (int)b, false);
++		}
++		break;
++
++	case FOLIO_CMD_KEY:
++		switch (b) {
++		case FOLIO_KEY_CHAR:
++			if (a > 0) {
++				browser_window_key_press(gw->bw, (uint32_t)a);
++			}
++			break;
++		case FOLIO_KEY_BACKSPACE:
++			browser_window_key_press(gw->bw, NS_KEY_DELETE_LEFT);
++			break;
++		case FOLIO_KEY_RETURN:
++			browser_window_key_press(gw->bw, NS_KEY_CR);
++			break;
++		case FOLIO_KEY_TAB:
++			browser_window_key_press(gw->bw, NS_KEY_TAB);
++			break;
++		case FOLIO_KEY_LEFT:
++			if (!browser_window_key_press(gw->bw, NS_KEY_LEFT)) {
++				widget_scroll_x(gw, -100, false);
++			}
++			break;
++		case FOLIO_KEY_RIGHT:
++			if (!browser_window_key_press(gw->bw, NS_KEY_RIGHT)) {
++				widget_scroll_x(gw, 100, false);
++			}
++			break;
++		case FOLIO_KEY_UP:
++			if (!browser_window_key_press(gw->bw, NS_KEY_UP)) {
++				widget_scroll_y(gw, -100, false);
++			}
++			break;
++		case FOLIO_KEY_DOWN:
++			if (!browser_window_key_press(gw->bw, NS_KEY_DOWN)) {
++				widget_scroll_y(gw, 100, false);
++			}
++			break;
++		case FOLIO_KEY_DELETE:
++			browser_window_key_press(gw->bw, NS_KEY_DELETE_RIGHT);
++			break;
++		case FOLIO_KEY_HOME:
++			browser_window_key_press(gw->bw, NS_KEY_LINE_START);
++			break;
++		case FOLIO_KEY_END:
++			browser_window_key_press(gw->bw, NS_KEY_LINE_END);
++			break;
++		case FOLIO_KEY_ESCAPE:
++			browser_window_key_press(gw->bw, NS_KEY_ESCAPE);
++			break;
++		default:
++			break;
++		}
++		break;
++
++	case FOLIO_CMD_ZOOM: {
++		int pct = (int)a;
++		if (pct < 50) pct = 50;
++		if (pct > 200) pct = 200;
++		browser_window_set_scale(gw->bw, (float)pct / 100.0f, true);
++		break;
++	}
++
++	case FOLIO_CMD_SET_JS:
++		nsoption_set_bool(enable_javascript, a != 0);
++		if (browser_window_has_content(gw->bw)) {
++			browser_window_reload(gw->bw, true);
++		}
++		break;
++
++	default:
++		break;
++	}
++}
++
+ static struct gui_window_table framebuffer_window_table = {
+ 	.create = gui_window_create,
+ 	.destroy = gui_window_destroy,
+@@ -2156,6 +2834,7 @@
+ 	.get_dimensions = gui_window_get_dimensions,
+ 	.event = gui_window_event,
+ 
++	.set_title = gui_window_set_title,
+ 	.set_url = gui_window_set_url,
+ 	.set_status = gui_window_set_status,
+ 	.set_pointer = gui_window_set_pointer,
+@@ -2185,9 +2864,13 @@
+ 	nsurl *url;
+ 	nserror ret;
+ 	nsfb_t *nsfb;
++	int32_t sandbox_mask;
++	const char *env_js;
++	bool initial_is_file = false;
+ 	struct netsurf_table framebuffer_table = {
+ 		.misc = &framebuffer_misc_table,
+ 		.window = &framebuffer_window_table,
++		.download = &folio_download_table,
+ 		.clipboard = framebuffer_clipboard_table,
+ 		.fetch = framebuffer_fetch_table,
+ 		.utf8 = framebuffer_utf8_table,
+@@ -2195,6 +2878,11 @@
+ 		.layout = framebuffer_layout_table,
+ 	};
+ 
++	signal(SIGPIPE, SIG_IGN);
++	folio_ipc_init_from_env();
++	sandbox_mask = folio_install_seccomp();
++	folio_ipc_send(FOLIO_EVT_SANDBOX, 0, sandbox_mask, 0, NULL, 0);
++
+         ret = netsurf_register(&framebuffer_table);
+         if (ret != NSERROR_OK) {
+ 		die("NetSurf operation table failed registration");
+@@ -2234,23 +2922,38 @@
+ 	/* Override, since we have no support for non-core SELECT menu */
+ 	nsoption_set_bool(core_select_menu, true);
+ 
++	/* Enforce Folio pure-viewport & sandbox options */
++	nsoption_set_charp(fb_toolbar_layout, strdup(""));
++	nsoption_set_int(fb_toolbar_size, 0);
++	nsoption_set_int(fb_furniture_size, 0);
++	nsoption_set_bool(fb_osk, false);
++	nsoption_set_charp(ca_bundle, strdup("/etc/ssl/certs/ca-certificates.crt"));
++	env_js = getenv("FOLIO_JS");
++	nsoption_set_bool(enable_javascript,
++			  (env_js != NULL && strcmp(env_js, "1") == 0));
++
+ 	if (process_cmdline(argc,argv) != true)
+ 		die("unable to process command line.\n");
+ 
++	if (!folio_url_is_allowed(feurl, &initial_is_file)) {
++		if (initial_is_file) {
++			folio_send_status("Blocked local file URL");
++		} else {
++			folio_send_status("Blocked unsupported URL scheme");
++		}
++		feurl = "about:blank";
++	}
++
+ 	nsfb = framebuffer_initialise(fename, fewidth, feheight, febpp);
+ 	if (nsfb == NULL)
+ 		die("Unable to initialise framebuffer");
+ 
+-	framebuffer_set_cursor(&pointer_image);
+-
+ 	if (fb_font_init() == false)
+ 		die("Unable to initialise the font system");
+ 
+ 	fbtk = fbtk_init(nsfb);
+ 
+-	fbtk_enable_oskb(fbtk);
+-
+-	urldb_load_cookies(nsoption_charp(cookie_file));
++	folio_ipc_set_cmd_handler(folio_handle_ipc_cmd, NULL);
+ 
+ 	/* create an initial browser window */
+ 
+@@ -2297,6 +3000,10 @@
+ 		width = 300;
+ 	if (height < 200)
+ 		height = 200;
++	if (width > FOLIO_FB_MAX_WIDTH)
++		width = FOLIO_FB_MAX_WIDTH;
++	if (height > FOLIO_FB_MAX_HEIGHT)
++		height = FOLIO_FB_MAX_HEIGHT;
+ 
+ 	if (framebuffer_resize(nsfb, width, height, febpp) == false) {
+ 		return;

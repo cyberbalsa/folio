@@ -8,43 +8,95 @@ use smithay::{
         pointer::{ButtonEvent, MotionEvent},
     },
 };
-use std::{os::unix::net::UnixDatagram, time::Instant};
+use std::{
+    os::unix::net::UnixDatagram,
+    time::{Duration, Instant},
+};
 
 impl App {
+    pub fn wake_saver(&mut self) {
+        self.last_input = Instant::now();
+        if self.saver.is_none() {
+            return;
+        }
+        if let Some(w) = self.windows.iter().rev().find(|w| w.role == Role::Saver) {
+            // Ask FLTK saver to close cleanly so it restores frontlight and USB.
+            w.top.send_close();
+        } else if let Some(saver) = self.saver.as_ref() {
+            // Saver has not mapped its window yet; request termination.
+            // SAFETY: saver.child.id() is a live direct child process PID.
+            unsafe {
+                libc::kill(saver.child.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        self.wake_deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+    }
+
     pub fn pointer(&mut self, event: TouchEvent) {
         self.last_input = Instant::now();
         let pointer = self.seat.get_pointer().unwrap();
         let time = self.started.elapsed().as_millis() as u32;
-        if let TouchEvent::Down(p) | TouchEvent::Move(p) = event {
-            let (x, y) = p.xy();
-            let focus = self.layers().iter().find_map(|w| {
-                let (top, h) = w.bounds(self.keys);
-                (y >= top && y < top + h).then(|| (w.surface().clone(), (0., top as f64).into()))
-            });
-            pointer.motion(
-                self,
-                focus,
-                &MotionEvent {
-                    location: (x as f64, y as f64).into(),
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                },
-            );
-        }
-        if !matches!(event, TouchEvent::Move(_)) {
-            pointer.button(
-                self,
-                &ButtonEvent {
-                    serial: SERIAL_COUNTER.next_serial(),
-                    time,
-                    button: 0x110,
-                    state: if matches!(event, TouchEvent::Up) {
-                        ButtonState::Released
-                    } else {
-                        ButtonState::Pressed
+        match event {
+            TouchEvent::Down(p) | TouchEvent::Move(p) => {
+                let (x, y) = p.xy();
+                let focus = self.layers().iter().find_map(|w| {
+                    let (top, h) = w.bounds(self.keys);
+                    (y >= top && y < top + h)
+                        .then(|| (w.surface().clone(), (0., top as f64).into()))
+                });
+                pointer.motion(
+                    self,
+                    focus,
+                    &MotionEvent {
+                        location: (x as f64, y as f64).into(),
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
                     },
-                },
-            );
+                );
+                if matches!(event, TouchEvent::Down(_)) {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time,
+                            button: 0x110,
+                            state: ButtonState::Pressed,
+                        },
+                    );
+                }
+            }
+            TouchEvent::Up => {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button: 0x110,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
+            TouchEvent::Cancel => {
+                pointer.motion(
+                    self,
+                    None,
+                    &MotionEvent {
+                        location: (-1., -1.).into(),
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                        button: 0x110,
+                        state: ButtonState::Released,
+                    },
+                );
+            }
         }
         pointer.frame(self);
     }
@@ -111,7 +163,7 @@ impl App {
                 self.last_input = Instant::now();
                 if self.saver.is_none() {
                     match folio_core::Component::Saver.command().spawn() {
-                        Ok(child) => self.saver = Some(child),
+                        Ok(child) => self.saver = Some(crate::Saver::new(child)),
                         Err(e) => eprintln!("screensaver: {e}"),
                     }
                 }

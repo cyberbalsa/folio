@@ -10,5 +10,7 @@ folio-protocol.workspace = true
 anyhow.workspace = true
 fltk.workspace = true
 epub = "2.1"
-html2text = "0.16"
+flate2 = "1.1"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+libc.workspace = true
 folio-eink-client = { path = "../eink-client" }

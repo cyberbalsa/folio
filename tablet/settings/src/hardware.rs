@@ -1,59 +1,59 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, process::Command};
+
 pub const INTERVAL: &str = "/sys/module/epdc_ey21/parameters/clean_every";
-const LIGHT: &str = "/sys/class/backlight/frontlight";
+const TRANSFER_BIN: &str = "/usr/sbin/folio-transfer";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageInfo {
+    pub free_mib: u64,
+    pub total_mib: u64,
+}
+
+impl StorageInfo {
+    pub fn used_percent(self) -> u64 {
+        if self.total_mib == 0 {
+            return 0;
+        }
+        self.total_mib
+            .saturating_sub(self.free_mib)
+            .saturating_mul(100)
+            / self.total_mib
+    }
+}
+
 pub fn pref(name: &str) -> String {
     fs::read_to_string(folio_core::config().join("folio").join(name))
         .unwrap_or_default()
         .trim()
         .into()
 }
+
 pub fn save(name: &str, value: &str) -> Result<()> {
     folio_core::write_state(&folio_core::config().join("folio").join(name), value)
 }
-fn number(path: &Path) -> Result<u32> {
-    Ok(fs::read_to_string(path)?.trim().parse()?)
-}
-pub fn brightness() -> Result<(u32, u32)> {
-    let base = Path::new(LIGHT);
-    let max = number(&base.join("max_brightness"))?;
-    let value = number(&base.join("brightness"))?;
-    ensure!(
-        max > 0 && max <= 255 && value <= max,
-        "Unexpected frontlight range"
-    );
-    Ok((value, max))
-}
+
 pub fn percent() -> Result<u32> {
-    let (value, max) = brightness()?;
-    Ok((value * 100 + max / 2) / max)
+    folio_core::frontlight_percent()
+        .map(u32::from)
+        .context("Frontlight unavailable")
 }
-pub fn level(percent: u32, max: u32) -> Result<u32> {
-    ensure!(
-        percent <= 100 && (1..=255).contains(&max),
-        "Invalid light level"
-    );
-    Ok((percent * max + 50) / 100)
-}
-pub fn light(value: u32) -> Result<()> {
-    ensure!(
-        run("pw1-frontlight", &["set", &value.to_string()])?,
-        "Cannot change frontlight"
-    );
-    Ok(())
-}
+
 pub fn set_light(pct: u32) -> Result<()> {
-    let (_, max) = brightness().context("Frontlight unavailable")?;
-    light(level(pct, max)?)?;
+    ensure!(pct <= 100, "Invalid light level");
+    folio_core::set_frontlight_percent(pct as u8)?;
     save("brightness", &pct.to_string())
 }
+
 pub fn run(program: &str, args: &[&str]) -> Result<bool> {
     Ok(Command::new(program).args(args).output()?.status.success())
 }
+
 pub fn link_up(iface: &str) -> Option<bool> {
     let flags = fs::read_to_string(format!("/sys/class/net/{iface}/flags")).ok()?;
     Some(u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()? & 1 != 0)
 }
+
 pub fn link(iface: &str, on: bool) -> Result<()> {
     let state = if on { "up" } else { "down" };
     ensure!(
@@ -63,17 +63,79 @@ pub fn link(iface: &str, on: bool) -> Result<()> {
     ensure!(link_up(iface) == Some(on), "Link change failed");
     Ok(())
 }
+
 pub fn usb(mode: &str) -> Result<()> {
     ensure!(matches!(mode, "on" | "awake" | "off"));
     link("usb0", mode != "off")?;
     save("usb", mode)
 }
+
+#[allow(clippy::unnecessary_cast)]
+pub fn root_storage() -> Option<StorageInfo> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: static C string "/" and valid local statvfs buffer.
+    let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    let total_bytes = (st.f_blocks as u64).saturating_mul(unit);
+    let free_bytes = (st.f_bavail as u64).saturating_mul(unit);
+    Some(StorageInfo {
+        free_mib: free_bytes / (1024 * 1024),
+        total_mib: total_bytes / (1024 * 1024),
+    })
+}
+
+pub fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+pub fn transfer_available() -> bool {
+    Path::new(TRANSFER_BIN).exists()
+}
+
+pub fn transfer_running() -> bool {
+    Command::new(TRANSFER_BIN)
+        .arg("status")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+pub fn set_transfer(on: bool) -> Result<String> {
+    ensure!(transfer_available(), "Wi-Fi book upload helper unavailable");
+    let action = if on { "start" } else { "stop" };
+    let out = Command::new(TRANSFER_BIN).arg(action).output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(if on {
+        "Wi-Fi book upload started.".into()
+    } else {
+        "Wi-Fi book upload stopped.".into()
+    })
+}
+
+const DEFAULT_BRIGHTNESS: u8 = 45;
+
 pub fn apply() {
-    if let Ok(pct) = pref("brightness").parse::<u32>() {
-        let result = brightness().and_then(|(_, max)| light(level(pct, max)?));
-        if let Err(e) = result {
-            eprintln!("frontlight: {e}");
-        }
+    let pct = pref("brightness")
+        .parse::<u8>()
+        .ok()
+        .filter(|&p| p <= 100)
+        .unwrap_or(DEFAULT_BRIGHTNESS);
+    if let Err(e) = folio_core::set_frontlight_percent(pct) {
+        eprintln!("frontlight: {e}");
     }
     if pref("usb") == "off"
         && let Err(e) = link("usb0", false)
@@ -86,15 +148,28 @@ pub fn apply() {
         eprintln!("radio: {e}");
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn light_range() {
-        assert_eq!(level(0, 255).unwrap(), 0);
-        assert_eq!(level(50, 255).unwrap(), 128);
-        assert_eq!(level(100, 255).unwrap(), 255);
-        assert!(level(101, 255).is_err());
-        assert!(level(100, 0).is_err());
+    fn storage_used_percent_handles_zero_and_normal() {
+        assert_eq!(
+            StorageInfo {
+                free_mib: 0,
+                total_mib: 0
+            }
+            .used_percent(),
+            0
+        );
+        assert_eq!(
+            StorageInfo {
+                free_mib: 250,
+                total_mib: 1000
+            }
+            .used_percent(),
+            75
+        );
     }
 }
